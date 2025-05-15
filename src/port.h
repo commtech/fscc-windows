@@ -88,6 +88,8 @@ THE SOFTWARE.
 
 #define CE_BIT 0x00040000
 
+#define RECD_BIT 0x02000000
+
 struct fscc_port *fscc_port_new(WDFDRIVER Driver, IN PWDFDEVICE_INIT DeviceInit);
 
 UINT32 fscc_port_get_register(struct fscc_port *port, unsigned bar,

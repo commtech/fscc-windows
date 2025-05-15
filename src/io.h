@@ -36,6 +36,12 @@ THE SOFTWARE.
 EVT_WDF_DPC FsccProcessRead;
 EVT_WDF_IO_QUEUE_IO_WRITE FsccEvtIoWrite;
 EVT_WDF_IO_QUEUE_IO_READ FsccEvtIoRead;
+EVT_WDF_DMA_ENABLER_FILL FsccEvtDmaEnablerFill;
+EVT_WDF_DMA_ENABLER_ENABLE FsccEvtDmaEnablerEnable;
+EVT_WDF_DMA_ENABLER_SELFMANAGED_IO_START FsccEvtDmaEnablerSelfManagedIoStart;
+EVT_WDF_DMA_ENABLER_SELFMANAGED_IO_STOP FsccEvtDmaEnablerSelfManagedIoStop;
+EVT_WDF_DMA_ENABLER_DISABLE FsccEvtDmaEnablerDisable;
+EVT_WDF_DMA_ENABLER_FLUSH FsccEvtDmaEnablerFlush;
 
 BOOLEAN fscc_port_uses_dma(struct fscc_port *port);
 unsigned fscc_io_is_streaming(struct fscc_port *port);
@@ -44,6 +50,8 @@ unsigned fscc_io_transmit_frame(struct fscc_port *port);
 void fscc_io_execute_transmit(struct fscc_port *port, unsigned dma);
 
 NTSTATUS fscc_io_initialize(struct fscc_port *port);
+NTSTATUS fscc_io_set_memory(struct fscc_port *port, struct fscc_memory *memory);
+NTSTATUS fscc_io_get_memory(struct fscc_port* port, struct fscc_memory* memory);
 NTSTATUS fscc_io_create_rx(struct fscc_port *port, UINT32 number_of_buffers, UINT32 size_of_buffers);
 NTSTATUS fscc_io_create_tx(struct fscc_port *port, UINT32 number_of_buffers, UINT32 size_of_buffers);
 void fscc_io_destroy_rx(struct fscc_port *port);
@@ -67,6 +75,7 @@ NTSTATUS fscc_dma_port_enable(struct fscc_port *port);
 NTSTATUS fscc_dma_port_disable(struct fscc_port *port);
 BOOLEAN fscc_dma_is_tx_running(struct fscc_port *port);
 BOOLEAN fscc_dma_is_rx_running(struct fscc_port *port);
+void fscc_dma_reset_master(struct fscc_port* port);
 
 void fscc_dma_apply_timestamps(struct fscc_port *port);
 size_t fscc_user_get_tx_space(struct fscc_port *port);

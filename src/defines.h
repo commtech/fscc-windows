@@ -24,6 +24,7 @@ THE SOFTWARE.
 #include <ntddk.h>
 #include <wdf.h>
 
+
 struct clock_data_fscc {
 	unsigned long frequency;
 	unsigned char clock_bits[20];
@@ -102,6 +103,7 @@ typedef struct fscc_port {
 	unsigned last_isr_value;
 	unsigned open_counter;
 	struct fscc_memory memory;
+	struct fscc_memory requested_memory;
 
 	WDFQUEUE write_queue;
 	WDFQUEUE write_queue2; /* TODO: Change name to be more descriptive. */
@@ -142,6 +144,12 @@ typedef struct fscc_port {
 	int tx_frame_size; // FIFO, The current TX frame size
 } FSCC_PORT;
 WDF_DECLARE_CONTEXT_TYPE(FSCC_PORT);
+
+// There's no way to get the parent object of the DmaEnabler. Seems like a massive oversight, but this should work instead.
+typedef struct fscc_dma {
+	WDFDEVICE device;
+} FSCC_DMA;
+WDF_DECLARE_CONTEXT_TYPE(FSCC_DMA);
 
 typedef LARGE_INTEGER fscc_timestamp;
 

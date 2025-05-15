@@ -495,10 +495,10 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	WDF_OBJECT_ATTRIBUTES  timerAttributes;
 	NTSTATUS  status;
 	UINT32 vstr;
-	struct fscc_memory memory;
 	struct fscc_port *port = 0;
 	struct clock_data_fscc default_fscc_clock;
 	int i;
+	UINT32 orig_CCR0;
 
 	UNREFERENCED_PARAMETER(ResourcesRaw);
 
@@ -550,48 +550,24 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	fscc_port_set_blocking_write(port, DEFAULT_BLOCKING_WRITE_VALUE);
 	fscc_port_set_force_fifo(port, DEFAULT_FORCE_FIFO_VALUE);
 	
-	memory.tx_num = DEFAULT_BUFFER_TX_NUM;
-	memory.rx_num = DEFAULT_BUFFER_RX_NUM;
-	memory.tx_size = DEFAULT_BUFFER_TX_SIZE;
-	memory.rx_size = DEFAULT_BUFFER_RX_SIZE;
-	fscc_port_get_default_memory(port, &memory);
-	status = fscc_io_create_rx(port, memory.rx_num, memory.rx_size);
-	if (!NT_SUCCESS(status)) {
-		fscc_io_destroy_rx(port);
-		fscc_io_destroy_tx(port);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"fscc_card_init build_rx failed %!STATUS!", status);
-		return status;
-	}
-	status = fscc_io_create_tx(port, memory.tx_num, memory.tx_size);
-	if (!NT_SUCCESS(status)) {
-		fscc_io_destroy_tx(port);
-		fscc_io_destroy_rx(port);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"fscc_card_init build_tx failed %!STATUS!", status);
-		return status;
-	}
-	
+	port->memory.tx_num = 0;
+	port->memory.rx_num = 0;
+	port->memory.tx_size = 0;
+	port->memory.rx_size = 0;
+	port->tx_descriptors = 0;
+	port->rx_descriptors = 0;
+
+	fscc_port_get_default_memory(port, &port->requested_memory);
+	//status = fscc_io_set_memory(port, &port->requested_memory); // done in FsccEvtDmaEnablerFill
 
 	FSCC_REGISTERS_INIT(port->register_storage);
-	port->register_storage.FIFOT = DEFAULT_FIFOT_VALUE;
-	port->register_storage.CCR0 = DEFAULT_CCR0_VALUE;
-	port->register_storage.CCR1 = DEFAULT_CCR1_VALUE;
-	port->register_storage.CCR2 = DEFAULT_CCR2_VALUE;
-	port->register_storage.BGR = DEFAULT_BGR_VALUE;
-	port->register_storage.SSR = DEFAULT_SSR_VALUE;
-	port->register_storage.SMR = DEFAULT_SMR_VALUE;
-	port->register_storage.TSR = DEFAULT_TSR_VALUE;
-	port->register_storage.TMR = DEFAULT_TMR_VALUE;
-	port->register_storage.RAR = DEFAULT_RAR_VALUE;
-	port->register_storage.RAMR = DEFAULT_RAMR_VALUE;
-	port->register_storage.PPR = DEFAULT_PPR_VALUE;
-	port->register_storage.TCR = DEFAULT_TCR_VALUE;
-	port->register_storage.IMR = DEFAULT_IMR_VALUE;
-	port->register_storage.DPLLR = DEFAULT_DPLLR_VALUE;
-	port->register_storage.FCR = DEFAULT_FCR_VALUE;
 	fscc_port_get_default_registers(port, &port->register_storage);
+
+	// Set the settings, but with the receiver off.
+	orig_CCR0 = (UINT32)port->register_storage.CCR0;
+	port->register_storage.CCR0 = port->register_storage.CCR0 | RECD_BIT;
 	fscc_port_set_registers(port, &port->register_storage);
+	port->register_storage.CCR0 = orig_CCR0;
 	
 	port->rx_frame_size = 0;
 	port->last_isr_value = 0;
@@ -603,8 +579,9 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	if(fscc_port_uses_dma(port)) 
 		fscc_dma_port_enable(port);
 	
-	fscc_io_purge_rx(port);
-	fscc_io_purge_tx(port);
+	// done in FsccEvtDmaEnablerFill
+	//fscc_io_purge_rx(port);
+	//fscc_io_purge_tx(port);
 	
 	WDF_TIMER_CONFIG_INIT(&timerConfig, timer_handler);
 	timerConfig.Period = TIMER_DELAY_MS;
@@ -632,8 +609,9 @@ WDFCMRESLIST ResourcesTranslated)
 
 	port = WdfObjectGet_FSCC_PORT(Device);
 
-	fscc_io_destroy_tx(port);
-	fscc_io_destroy_rx(port);
+	// Done in FsccEvtDmaEnablerFlush
+	//fscc_io_destroy_tx(port);
+	//fscc_io_destroy_rx(port);
 
 	status = fscc_card_delete(&port->card, ResourcesTranslated);
 
@@ -1039,6 +1017,43 @@ IN ULONG IoControlCode)
 			bytes_returned = sizeof(*force_fifo);
 		}
 		break;
+
+	case FSCC_SET_MEMORY: {
+			struct fscc_memory *memory = 0;
+
+			status = WdfRequestRetrieveInputBuffer(Request, sizeof(*memory), (PVOID*)&memory, NULL);
+			if (!NT_SUCCESS(status)) {
+				TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+					"WdfRequestRetrieveInputBuffer failed %!STATUS!", status);
+				break;
+			}
+
+			port->requested_memory = *memory;
+
+			status = fscc_io_set_memory(port, &port->requested_memory);
+		}
+		break;
+
+	case FSCC_GET_MEMORY: {
+			struct fscc_memory *memory = 0;
+
+			status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*memory), (PVOID*)&memory, NULL);
+			if (!NT_SUCCESS(status)) {
+				TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+					"WdfRequestRetrieveInputBuffer failed %!STATUS!", status);
+				break;
+			}
+			status = fscc_io_get_memory(port, memory);
+			bytes_returned = sizeof(*memory);
+		}
+		break;
+
+	case FSCC_RESET_DMA: {
+			if(port->has_dma)
+				fscc_dma_reset_master(port);
+		}
+		break;
+
 	default:
 		status = STATUS_NOT_SUPPORTED;
 		TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,

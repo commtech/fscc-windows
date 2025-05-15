@@ -170,6 +170,55 @@ void fscc_io_link_desc(struct dma_frame **descs, size_t number_of_buffers)
 	}
 }
 
+NTSTATUS fscc_io_set_memory(struct fscc_port *port, struct fscc_memory *memory)
+{
+	NTSTATUS status;
+	UINT32 orig_CCR0;
+
+	return_val_if_untrue(port, STATUS_UNSUCCESSFUL);
+	return_val_if_untrue(memory, STATUS_UNSUCCESSFUL);
+
+	if (memory->rx_num != port->memory.rx_num || memory->rx_size != port->memory.rx_size) {
+		orig_CCR0 = (UINT32)port->register_storage.CCR0;
+		fscc_port_set_register(port, 0, CCR0_OFFSET, orig_CCR0 | RECD_BIT);
+		fscc_io_destroy_rx(port);
+		status = fscc_io_create_rx(port, memory->rx_num, memory->rx_size);
+		if (!NT_SUCCESS(status)) {
+			fscc_io_destroy_rx(port);
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+				"fscc_io_create_memory rx failed %!STATUS!", status);
+			fscc_port_set_register(port, 0, CCR0_OFFSET, orig_CCR0);
+			return status;
+		}
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Updated rx memory: Number: %u, Size: %u", port->memory.rx_num, port->memory.rx_size);
+		fscc_port_set_register(port, 0, CCR0_OFFSET, orig_CCR0);
+	}
+
+	if (memory->tx_num != port->memory.tx_num || memory->tx_size != port->memory.tx_size) {
+		fscc_io_destroy_tx(port);
+		status = fscc_io_create_tx(port, memory->tx_num, memory->tx_size);
+		if (!NT_SUCCESS(status)) {
+			fscc_io_destroy_tx(port);
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+				"fscc_io_create_memory tx failed %!STATUS!", status);
+			return status;
+		}
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Updated tx memory: Number: %u, Size: %u", port->memory.tx_num, port->memory.tx_size);
+	}
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS fscc_io_get_memory(struct fscc_port *port, struct fscc_memory *memory)
+{
+	memory->tx_num = port->memory.tx_num;
+	memory->rx_num = port->memory.rx_num;
+	memory->tx_size = port->memory.tx_size;
+	memory->rx_size = port->memory.rx_size;
+
+	return STATUS_SUCCESS;
+}
+
 NTSTATUS fscc_io_create_rx(struct fscc_port *port, UINT32 number_of_buffers, UINT32 size_of_buffers)
 {
 	UINT32 i;
@@ -272,6 +321,8 @@ void fscc_io_destroy_rx(struct fscc_port *port)
 	
 	ExFreePoolWithTag(port->rx_descriptors, 'CSED');
 	port->rx_descriptors = 0;
+	port->memory.rx_size = 0;
+	port->memory.rx_num = 0;
 }
 
 void fscc_io_destroy_tx(struct fscc_port *port)
@@ -293,24 +344,132 @@ void fscc_io_destroy_tx(struct fscc_port *port)
 	
 	ExFreePoolWithTag(port->tx_descriptors, 'CSED');
 	port->tx_descriptors = 0;
+	port->memory.tx_size = 0;
+	port->memory.tx_num = 0;
 }
 
 NTSTATUS fscc_io_initialize(struct fscc_port *port)
 {
 	NTSTATUS status;
 	WDF_DMA_ENABLER_CONFIG dma_config;
+	struct fscc_dma *fsccdma = 0;
+	WDF_OBJECT_ATTRIBUTES attributes;
 
 	// The registers are 4 bytes.
 	WdfDeviceSetAlignmentRequirement(port->device, FILE_LONG_ALIGNMENT);
 	// Technically the descriptors allowed for 536870911 (0x1FFFFFFF) but rounding might be best.
 	WDF_DMA_ENABLER_CONFIG_INIT(&dma_config, WdfDmaProfilePacket, 536870000);
-	status = WdfDmaEnablerCreate(port->device, &dma_config, WDF_NO_OBJECT_ATTRIBUTES, &port->dma_enabler);
+	dma_config.EvtDmaEnablerFill = FsccEvtDmaEnablerFill;
+	dma_config.EvtDmaEnablerEnable = FsccEvtDmaEnablerEnable;
+	dma_config.EvtDmaEnablerSelfManagedIoStart = FsccEvtDmaEnablerSelfManagedIoStart;
+	dma_config.EvtDmaEnablerSelfManagedIoStop = FsccEvtDmaEnablerSelfManagedIoStop;
+	dma_config.EvtDmaEnablerDisable = FsccEvtDmaEnablerDisable;
+	dma_config.EvtDmaEnablerFlush = FsccEvtDmaEnablerFlush;
+	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, FSCC_DMA);
+	status = WdfDmaEnablerCreate(port->device, &dma_config, &attributes, &port->dma_enabler);
 	if(!NT_SUCCESS(status)) {
 		port->has_dma = 0;
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDmaEnablerCreate failed: %!STATUS!", status);
 		return status;
 	}
+	fsccdma = WdfObjectGet_FSCC_DMA(port->dma_enabler);
+	fsccdma->device = port->device;
+
 	return status;
+}
+
+NTSTATUS FsccEvtDmaEnablerFill(WDFDMAENABLER DmaEnabler)
+{
+	struct fscc_port *port = 0;
+	struct fscc_dma *fsccdma = 0;
+	NTSTATUS status;
+
+	fsccdma = WdfObjectGet_FSCC_DMA(DmaEnabler);
+	port = WdfObjectGet_FSCC_PORT(fsccdma->device);
+
+	status = fscc_io_set_memory(port, &port->requested_memory);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"FsccEvtDmaEnablerFill - fscc_io_set_memory failed %!STATUS!", status);
+		return status;
+	}
+	fscc_io_purge_rx(port);
+	fscc_io_purge_tx(port);
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS FsccEvtDmaEnablerEnable(WDFDMAENABLER DmaEnabler)
+{
+	struct fscc_port *port = 0;
+	struct fscc_dma *fsccdma = 0;
+
+	fsccdma = WdfObjectGet_FSCC_DMA(DmaEnabler);
+	port = WdfObjectGet_FSCC_PORT(fsccdma->device);
+
+	// Does not work to resolve the hibernate issue.
+	//WdfInterruptEnable(port->interrupt);
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS FsccEvtDmaEnablerSelfManagedIoStart(WDFDMAENABLER DmaEnabler)
+{
+	struct fscc_port* port = 0;
+	struct fscc_dma* fsccdma = 0;
+
+	fsccdma = WdfObjectGet_FSCC_DMA(DmaEnabler);
+	port = WdfObjectGet_FSCC_PORT(fsccdma->device);
+
+	// Turn set the CCR0 back to it's original value.
+	// This is done because SelfManagedIoStop could have disabled the receiver.
+	// Or this could be running on initialization.
+	fscc_port_set_register(port, 0, CCR0_OFFSET, (UINT32)port->register_storage.CCR0);
+	fscc_dma_reset_master(port);
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS FsccEvtDmaEnablerSelfManagedIoStop(WDFDMAENABLER DmaEnabler)
+{
+	struct fscc_port* port = 0;
+	struct fscc_dma* fsccdma = 0;
+
+	fsccdma = WdfObjectGet_FSCC_DMA(DmaEnabler);
+	port = WdfObjectGet_FSCC_PORT(fsccdma->device);
+
+	// Turn the receiver off.
+	fscc_port_set_register(port, 0, CCR0_OFFSET, (UINT32)(port->register_storage.CCR0 | RECD_BIT));
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS FsccEvtDmaEnablerDisable(WDFDMAENABLER DmaEnabler)
+{
+	struct fscc_port *port = 0;
+	struct fscc_dma *fsccdma = 0;
+
+	fsccdma = WdfObjectGet_FSCC_DMA(DmaEnabler);
+	port = WdfObjectGet_FSCC_PORT(fsccdma->device);
+
+	// Does not work to resolve the hibernate issue.
+	//WdfInterruptDisable(port->interrupt);
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS FsccEvtDmaEnablerFlush(WDFDMAENABLER DmaEnabler)
+{
+	struct fscc_port *port = 0;
+	struct fscc_dma *fsccdma = 0;
+
+	fsccdma = WdfObjectGet_FSCC_DMA(DmaEnabler);
+	port = WdfObjectGet_FSCC_PORT(fsccdma->device);
+	
+	fscc_io_destroy_tx(port);
+	fscc_io_destroy_rx(port);
+
+	return STATUS_SUCCESS;
 }
 
 NTSTATUS fscc_io_reset_rx(struct fscc_port *port) {
@@ -364,8 +523,7 @@ NTSTATUS fscc_io_purge_rx(struct fscc_port *port)
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Purging receive data");
 	
 	orig_CCR0 = (UINT32)port->register_storage.CCR0;
-	// enable RECD
-	fscc_port_set_register(port, 0, CCR0_OFFSET, orig_CCR0 | 0x02000000);
+	fscc_port_set_register(port, 0, CCR0_OFFSET, orig_CCR0 | RECD_BIT);
 	
 	WdfSpinLockAcquire(port->board_rx_spinlock);
 	fscc_io_reset_rx(port);
@@ -382,7 +540,6 @@ NTSTATUS fscc_io_purge_rx(struct fscc_port *port)
 	WdfIoQueueStart(port->read_queue);
 	WdfIoQueueStart(port->read_queue2);
 	
-	// disable RECD
 	fscc_port_set_register(port, 0, CCR0_OFFSET, orig_CCR0);
 	
 	return STATUS_SUCCESS;
@@ -450,6 +607,7 @@ BOOLEAN fscc_dma_is_master_dead(struct fscc_port *port)
 // To reset the master, we need to write to the first port, so we skip port_set_register
 void fscc_dma_reset_master(struct fscc_port *port)
 {
+	if (!fscc_port_uses_dma(port)) return;
 	fscc_card_set_register(&port->card, 2, DMACCR_OFFSET, 0x10000);
 }
 
