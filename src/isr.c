@@ -35,12 +35,34 @@ THE SOFTWARE.
 #define TX_FIFO_SIZE 4096
 #define MAX_LEFTOVER_BYTES 3
 
+
+//
+// JRD
+// For reasons completely unclear to me, at this time, when Windows 10 goes into sleep mode, it will no longer
+// receive any interrupts even after it wakes back up. This was tested by putting debug prints in fscc_isr 
+// and running some basic io before and after hibernate. Before: DbgPrints. After: No DbgPrints.
+// Currently the timer still manages to handle IO with DMA, just at a much much slower speed than interrupt driven IO.
+// Not really an acceptable solution, but a happy coincidence all the same.
+//
+// I've also hooked into EVT_WDF_INTERRUPT_ENABLE and EVT_WDF_INTERRUPT_DISABLE and confirmed that the interrupts
+// are getting both enabled and disabled appropriately on sleep/etc. This test has since been removed after being
+// proven.
+//
+// Idea for next test - add a direct ISR register read to the timer test to see if the ISR is still changing
+// even after it hibernates, and the computer simply isn't getting the 'message'.
+// TESTED, as far as I can tell the isr stops changing. This indicates a firmware or hardware bug. I also
+// tested the IMR register to make sure that it wasn't getting overwritten with 0xffffffff or something after 
+// it was put to sleep. It seems to retain its original value, so that doesn't seem to be the cause.
+// 
+// Also test older drivers. I don't think this used to happen. What's different?
+// TESTED, problem existed in 2.7.8 too
+//
+
 BOOLEAN fscc_isr(WDFINTERRUPT Interrupt, ULONG MessageID)
 {
 	struct fscc_port *port = 0;
 	BOOLEAN handled = FALSE;
 	unsigned isr_value = 0;
-	unsigned using_dma = 0;
 
 	UNREFERENCED_PARAMETER(MessageID);
 
@@ -49,62 +71,26 @@ BOOLEAN fscc_isr(WDFINTERRUPT Interrupt, ULONG MessageID)
 	isr_value = fscc_port_get_register(port, 0, ISR_OFFSET);
 
 	if (!isr_value)
-	return handled;
+		return handled;
 
 	handled = TRUE;
 
 	port->last_isr_value |= isr_value;
-	
-	using_dma = fscc_port_uses_dma(port);
-	// TODO 
-	// DR_HI is not triggering at all. I've checked IMR, I've checked
-	// framing mode and transparent mode, no DR_HI.
-	// This creates a problem in transparent mode with DMA - there's no
-	// mechanism to alert the waiting read request that new data has arrived.
-	// This can be worked around by always using RLC with transparent mode.
-	if (using_dma) {
-		if (isr_value & RFE)
-			WdfDpcEnqueue(port->timestamp_dpc);
-		
-		if (isr_value & (DR_HI | DR_FE | RFT | RFS | RFE))
-			WdfDpcEnqueue(port->process_read_dpc);
-	}
-	else {
-		if (isr_value & (RFE | RFT | RFS | RFO | RDO ))
-			WdfDpcEnqueue(port->iframe_dpc);
-		
-		if (isr_value & (TFT | TDU | ALLS))
-			WdfDpcEnqueue(port->oframe_dpc);
-	}
 
-	// TODO error handling for RDO, RFO, TDU, etc?
-	
-	if (isr_value & ALLS)
-		WdfDpcEnqueue(port->alls_dpc);
-	
-	WdfDpcEnqueue(port->isr_alert_dpc);
+	WdfInterruptQueueDpcForIsr(Interrupt);
 
 	return handled;
 }
 
-void isr_alert_worker(WDFDPC Dpc)
+void isr_alert_worker(struct fscc_port *port, UINT32 isr_value)
 {
-	struct fscc_port *port = 0;
 	NTSTATUS status = STATUS_SUCCESS;
 	WDFREQUEST Request;
 	unsigned *mask = 0;
 	unsigned *matches = 0;
-	unsigned isr_value = 0;
-
 	WDFREQUEST tagRequest = NULL;
 	WDFREQUEST prevTagRequest = NULL;
-
-	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
 	
-	isr_value = port->last_isr_value;
-	
-	port->last_isr_value = 0;
-
 	do {
 		status = WdfIoQueueFindRequest(
 		port->isr_queue,
@@ -197,41 +183,8 @@ void isr_alert_worker(WDFDPC Dpc)
 	} while (TRUE);
 
 #ifdef DEBUG
-	print_interrupts(isr_value);
+	//print_interrupts(isr_value);
 #endif
-}
-
-void timestamp_worker(WDFDPC Dpc)
-{
-	struct fscc_port *port = 0;
-	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
-	
-	if(!fscc_port_uses_dma(port)) return;
-	
-	fscc_dma_apply_timestamps(port);
-}
-
-void iframe_worker(WDFDPC Dpc)
-{
-	struct fscc_port *port = 0;
-
-	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
-
-	return_if_untrue(port);
-	if(fscc_port_uses_dma(port)) return;
-	fscc_fifo_read_data(port);
-	WdfDpcEnqueue(port->process_read_dpc);
-}
-
-void oframe_worker(WDFDPC Dpc)
-{
-	struct fscc_port *port = 0;
-
-	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
-
-	return_if_untrue(port);
-	if(fscc_port_uses_dma(port)) return;
-	fscc_io_transmit_frame(port);
 }
 
 void alls_worker(WDFDPC Dpc)
@@ -256,57 +209,135 @@ void alls_worker(WDFDPC Dpc)
 	}
 }
 
-void request_worker(WDFDPC Dpc)
-{
-	struct fscc_port *port = 0;
-	char *data_buffer = NULL;
-	UINT32 write_count = 0;
-	NTSTATUS status = STATUS_SUCCESS;
-	WDFREQUEST Request = NULL, tagRequest = NULL, prevTagRequest = NULL;
-	WDF_REQUEST_PARAMETERS params;
-	UINT32 Length;
-
-	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
-
-	WDF_REQUEST_PARAMETERS_INIT(&params);
-	status = WdfIoQueueFindRequest(port->blocking_request_queue, prevTagRequest, NULL, &params, &tagRequest);
-	if (prevTagRequest) WdfObjectDereference(prevTagRequest);
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_VERBOSE, TRACE_DEVICE, "WdfIoQueueFindRequest failed %!STATUS!", status);
-		return;
-	}
-	Length = (UINT32)params.Parameters.Write.Length;
-	
-	if(fscc_user_get_tx_space(port) < Length) 
-		return;
-	
-	status = WdfIoQueueRetrieveFoundRequest(port->blocking_request_queue, tagRequest, &Request);
-	WdfObjectDereference(tagRequest);
-	if (!NT_SUCCESS(status)) return;
-
-	status = WdfRequestRetrieveInputBuffer(Request, Length, (PVOID *)&data_buffer, NULL);
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestRetrieveInputBuffer failed %!STATUS!", status);
-		WdfRequestComplete(Request, status);
-		return;
-	}
-	// TODO can I pass the request to wait_on_write queue here?
-	status = fscc_user_write_frame(port, data_buffer, Length, &write_count);
-
-	WdfRequestCompleteWithInformation(Request, status, write_count);
-	if(!fscc_port_uses_dma(port))
-		WdfDpcEnqueue(port->oframe_dpc);
-}
-
 VOID timer_handler(WDFTIMER Timer)
 {
 	struct fscc_port *port = 0;
+	//UINT32 txcnt, tfcnt, rfcnt, rxcnt;
 
 	port = WdfObjectGet_FSCC_PORT(WdfTimerGetParentObject(Timer));
 	
-	if(fscc_port_uses_dma(port)) 
-		WdfDpcEnqueue(port->process_read_dpc);
-	else 
-		WdfDpcEnqueue(port->iframe_dpc);
-	WdfDpcEnqueue(port->request_dpc);
+	if (fscc_port_uses_dma(port)) {
+		process_read(port);
+		process_write(port);
+	}
+	else {
+		fscc_fifo_read_data(port);
+		process_read(port);
+		process_write(port);
+		fscc_fifo_write_data(port);
+	}
+}
+
+/*
+NTSTATUS EvtWdfInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+	struct fsccxmc_port* port = 0;
+	UINT32 h2coffset, c2hoffset;
+
+	UNREFERENCED_PARAMETER(Interrupt);
+	port = WdfObjectGet_FSCCXMC_PORT(AssociatedDevice);
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "CH%d: Interrupts disabled!\n", port->channel);
+
+	h2coffset = 0x1 << port->channel;
+	c2hoffset = 0x1 << (port->channel + 4);
+	disable_channel_interrupts(port, (h2coffset | c2hoffset));
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS EvtWdfInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
+{
+	struct fsccxmc_port* port = 0;
+	UINT32 h2coffset, c2hoffset;
+
+	UNREFERENCED_PARAMETER(Interrupt);
+	port = WdfObjectGet_FSCCXMC_PORT(AssociatedDevice);
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "CH%d: Interrupts enabled!\n", port->channel);
+
+	h2coffset = 0x1 << port->channel;
+	c2hoffset = 0x1 << (port->channel + 4);
+	enable_channel_interrupts(port, (h2coffset | c2hoffset));
+
+	return STATUS_SUCCESS;
+
+}
+*/
+
+void EvtInterruptDpc(WDFINTERRUPT interrupt, WDFOBJECT device)
+{
+	struct fscc_port* port = 0;
+	UINT32 isr_value;
+	unsigned using_dma = 0;
+
+	UNREFERENCED_PARAMETER(interrupt);
+
+	port = WdfObjectGet_FSCC_PORT(device);
+
+	isr_value = port->last_isr_value;
+	port->last_isr_value = 0;
+
+	using_dma = fscc_port_uses_dma(port);
+	// TODO 
+	// DR_HI is not triggering at all. I've checked IMR, I've checked
+	// framing mode and transparent mode, no DR_HI.
+	// This creates a problem in transparent mode with DMA - there's no
+	// mechanism to alert the waiting read request that new data has arrived.
+	// This can be worked around by always using RLC with transparent mode.
+	if (using_dma) {
+		if (isr_value & RFE)
+			fscc_dma_apply_timestamps(port);
+
+		if (isr_value & (DR_HI | DR_FE | RFT | RFS | RFE))
+			process_read(port);
+
+		if (isr_value & (DT_FE | DT_HI | DT_STOP))
+			process_write(port);
+	}
+	else {
+		if (isr_value & (RFE | RFT | RFS | RFO | RDO)) {
+			fscc_fifo_read_data(port);
+			process_read(port);
+		}
+
+		if (isr_value & (TFT | TDU | ALLS)) {
+			process_write(port);
+			fscc_fifo_write_data(port);
+		}
+
+	}
+
+	if (isr_value & (RFO | RDO | RFL | TDU))
+		DbgPrint("Error! ISR: 0x%8.8x\n", isr_value);
+
+	// TODO error handling for RDO, RFO, TDU, etc?
+
+
+	if (isr_value & ALLS)
+		WdfDpcEnqueue(port->alls_dpc);
+
+	isr_alert_worker(port, isr_value);
+
+	return;
+}
+
+NTSTATUS CreateInterruptNoResource(struct fscc_port* port)
+{
+	WDF_INTERRUPT_CONFIG  interruptConfig;
+	WDF_OBJECT_ATTRIBUTES  interruptAttributes;
+	NTSTATUS status;
+
+	WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, fscc_isr, EvtInterruptDpc);
+	interruptConfig.ShareVector = WdfTrue;
+	//interruptConfig.EvtInterruptEnable = EvtWdfInterruptEnable;
+	//interruptConfig.EvtInterruptDisable = EvtWdfInterruptDisable;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&interruptAttributes);
+	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&interruptAttributes, FSCC_PORT);
+
+	status = WdfInterruptCreate(port->device, &interruptConfig, &interruptAttributes, &port->interrupt);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfInterruptCreate failed %x\n", status);
+	}
+	return status;
+
 }

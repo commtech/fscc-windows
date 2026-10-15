@@ -74,9 +74,6 @@ IN PWDFDEVICE_INIT DeviceInit)
 	WDF_PNPPOWER_EVENT_CALLBACKS  pnpPowerCallbacks;
 	WDF_DEVICE_PNP_CAPABILITIES pnpCaps;
 
-	WDF_INTERRUPT_CONFIG  interruptConfig;
-	WDF_OBJECT_ATTRIBUTES  interruptAttributes;
-
 	WDF_DPC_CONFIG dpcConfig;
 	WDF_OBJECT_ATTRIBUTES dpcAttributes;
 
@@ -164,19 +161,11 @@ IN PWDFDEVICE_INIT DeviceInit)
 	port->device = device;
 	port->open_counter = 0;
 
-
-	WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, fscc_isr, NULL);
-	interruptConfig.ShareVector = WdfTrue;
-	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&interruptAttributes, FSCC_PORT);
-
-	status = WdfInterruptCreate(port->device, &interruptConfig,
-	&interruptAttributes, &port->interrupt);
+	status = CreateInterruptNoResource(port);
 	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfInterruptCreate failed %!STATUS!", status);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfInterruptCreate failed %x\n", status);
 		return 0;
 	}
-
 
 	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
 	queue_config.EvtIoDeviceControl = FsccEvtIoDeviceControl;
@@ -386,76 +375,6 @@ IN PWDFDEVICE_INIT DeviceInit)
 		return 0;
 	}
 
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &oframe_worker);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->oframe_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &iframe_worker);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->iframe_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &FsccProcessRead);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->process_read_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
-		return 0;
-	}    
-
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &isr_alert_worker);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->isr_alert_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
-		return 0;
-	}    
-
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &request_worker);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->request_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
-		return 0;
-	}
-
 	WDF_DPC_CONFIG_INIT(&dpcConfig, &alls_worker);
 	dpcConfig.AutomaticSerialization = TRUE;
 
@@ -463,20 +382,6 @@ IN PWDFDEVICE_INIT DeviceInit)
 	dpcAttributes.ParentObject = port->device;
 
 	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->alls_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &timestamp_worker);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->timestamp_dpc);
 	if (!NT_SUCCESS(status)) {
 		WdfObjectDelete(port->device);
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
@@ -1618,6 +1523,7 @@ NTSTATUS fscc_port_set_force_fifo(struct fscc_port *port, BOOLEAN value)
 		port->force_fifo = (value) ? TRUE : FALSE;
 		if(port->force_fifo) fscc_dma_port_disable(port);
 		else fscc_dma_port_enable(port);
+		fscc_dma_reset_master(port);
 	}
 	return STATUS_SUCCESS;
 }

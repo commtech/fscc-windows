@@ -32,8 +32,6 @@ THE SOFTWARE.
 #define DESC_HI_BIT 0x20000000
 #define DMA_MAX_LENGTH 0x1fffffff
 
-
-EVT_WDF_DPC FsccProcessRead;
 EVT_WDF_IO_QUEUE_IO_WRITE FsccEvtIoWrite;
 EVT_WDF_IO_QUEUE_IO_READ FsccEvtIoRead;
 EVT_WDF_DMA_ENABLER_FILL FsccEvtDmaEnablerFill;
@@ -46,7 +44,6 @@ EVT_WDF_DMA_ENABLER_FLUSH FsccEvtDmaEnablerFlush;
 BOOLEAN fscc_port_uses_dma(struct fscc_port *port);
 unsigned fscc_io_is_streaming(struct fscc_port *port);
 unsigned fscc_io_has_incoming_data(struct fscc_port *port);
-unsigned fscc_io_transmit_frame(struct fscc_port *port);
 void fscc_io_execute_transmit(struct fscc_port *port, unsigned dma);
 
 NTSTATUS fscc_io_initialize(struct fscc_port *port);
@@ -79,10 +76,13 @@ void fscc_dma_reset_master(struct fscc_port* port);
 
 void fscc_dma_apply_timestamps(struct fscc_port *port);
 size_t fscc_user_get_tx_space(struct fscc_port *port);
-int fscc_fifo_read_data(struct fscc_port *port);
-int fscc_fifo_write_data(struct fscc_port *port);
+int fscc_fifo_read_data(struct fscc_port* port);
+int fscc_fifo_write_data(struct fscc_port* port);
 int fscc_user_read_stream(struct fscc_port *port, char *buf, UINT32 buf_length, UINT32*out_length);
 int fscc_user_read_frame(struct fscc_port *port, char *buf, UINT32 buf_length, UINT32*out_length);
 int fscc_user_write_frame(struct fscc_port *port, char *buf, UINT32 data_length, UINT32*out_length);
 unsigned fscc_user_next_read_size(struct fscc_port *port, UINT32*bytes);
+
+NTSTATUS process_write(struct fscc_port* port);
+NTSTATUS process_read(struct fscc_port* port);
 #endif

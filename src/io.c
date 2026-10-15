@@ -37,64 +37,6 @@ THE SOFTWARE.
 NTSTATUS fscc_io_reset_tx(struct fscc_port *port);
 NTSTATUS fscc_io_reset_rx(struct fscc_port *port);
 
-void FsccProcessRead(WDFDPC Dpc)
-{
-	struct fscc_port *port = 0;
-	NTSTATUS status = STATUS_SUCCESS;
-	PCHAR data_buffer = NULL;
-	UINT32 read_count = 0;
-	WDFREQUEST request;
-	unsigned length = 0;
-	WDF_REQUEST_PARAMETERS params;
-	UINT32 frame_ready, streaming;
-	UINT32 bytes_ready;
-	
-	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
-	streaming = fscc_io_is_streaming(port);
-	WdfSpinLockAcquire(port->board_rx_spinlock);
-	frame_ready = fscc_user_next_read_size(port, &bytes_ready);
-	WdfSpinLockRelease(port->board_rx_spinlock);
-	if (bytes_ready == 0) return;
-	if (!streaming && !frame_ready) return;
-	
-	status = WdfIoQueueRetrieveNextRequest(port->read_queue2, &request);
-	if (!NT_SUCCESS(status)) {
-		if (status != STATUS_NO_MORE_ENTRIES) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-			"WdfIoQueueRetrieveNextRequest failed %!STATUS!",
-			status);
-		}
-
-		return;
-	}
-
-
-	WDF_REQUEST_PARAMETERS_INIT(&params);
-	WdfRequestGetParameters(request, &params);
-	length = (unsigned)params.Parameters.Read.Length;
-
-	status = WdfRequestRetrieveOutputBuffer(request, length,
-	(PVOID*)&data_buffer, NULL);
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfRequestRetrieveOutputBuffer failed %!STATUS!", status);
-		WdfRequestComplete(request, status);
-		return;
-	}
-	
-	if (streaming) status = fscc_user_read_stream(port, data_buffer, length, &read_count);
-	else status = fscc_user_read_frame(port, data_buffer, length, &read_count);
-
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
-		"fscc_port_{frame,stream}_read failed %!STATUS!", status);
-		WdfRequestComplete(request, status);
-		return;
-	}
-
-	WdfRequestCompleteWithInformation(request, status, read_count);
-}
-
 struct dma_frame *fscc_io_create_frame(struct fscc_port *port, UINT32 size_of_buffer)
 {
 	NTSTATUS status = STATUS_SUCCESS;
@@ -425,7 +367,7 @@ NTSTATUS FsccEvtDmaEnablerSelfManagedIoStart(WDFDMAENABLER DmaEnabler)
 	// This is done because SelfManagedIoStop could have disabled the receiver.
 	// Or this could be running on initialization.
 	fscc_port_set_register(port, 0, CCR0_OFFSET, (UINT32)port->register_storage.CCR0);
-	fscc_dma_reset_master(port);
+	//fscc_dma_reset_master(port);
 
 	return STATUS_SUCCESS;
 }
@@ -792,94 +734,110 @@ size_t fscc_user_get_tx_space(struct fscc_port *port)
 #define TX_FIFO_SIZE 4096
 int fscc_fifo_write_data(struct fscc_port *port)
 {
-	unsigned fifo_space, write_length, frame_size = 0, size_in_fifo;
+	UINT32 fifo_space, write_length, frame_size = 0, size_in_fifo;
 	UINT32 data_written = 0;
 	UINT32 i;
 	UINT32 txcnt = 0, tfcnt = 0;
 
-	tfcnt = fscc_io_get_TFCNT(port);
-	if(tfcnt > 254)
-		return 0;
-	
-	txcnt = fscc_io_get_TXCNT(port);
-	fifo_space = TX_FIFO_SIZE - txcnt - 1;
-	fifo_space -= fifo_space % 4;
-	if(fifo_space > TX_FIFO_SIZE)
-		return 0;
-	
 	WdfSpinLockAcquire(port->board_tx_spinlock);
-	for(i = 0; i < port->memory.tx_num; i++) {
-		if((port->tx_descriptors[port->fifo_tx_desc]->desc->control&DESC_CSTOP_BIT)==DESC_CSTOP_BIT)
+
+	for (i = 0; i < port->memory.tx_num; i++) {
+		// This descriptor has no data, so break.
+		if ((port->tx_descriptors[port->fifo_tx_desc]->desc->control & DESC_CSTOP_BIT) == DESC_CSTOP_BIT)
 			break;
-		
+
+		// Determine the maximum amount of data that can fit
+		txcnt = fscc_io_get_TXCNT(port);
+		fifo_space = TX_FIFO_SIZE - txcnt - 1;
+		fifo_space -= (fifo_space % 4);
+
+		// If the upcoming descriptor can't fit in the FIFO, break.
 		write_length = port->tx_descriptors[port->fifo_tx_desc]->desc->data_count;
 		size_in_fifo = write_length + (4 - write_length % 4);
-		if(fifo_space < size_in_fifo)
+		if (fifo_space < size_in_fifo) 
 			break;
-		
-		if((port->tx_descriptors[port->fifo_tx_desc]->desc->control&DESC_FE_BIT)==DESC_FE_BIT) {
-			if(tfcnt > 255)
+
+		// If this is a new frame and we can't fit another frame into the frame_count, break.
+		if ((port->tx_descriptors[port->fifo_tx_desc]->desc->control & DESC_FE_BIT) == DESC_FE_BIT) {
+			tfcnt = fscc_io_get_TFCNT(port);
+			if (tfcnt > 254) 
 				break;
-			if(frame_size)
-				break;
-			frame_size = port->tx_descriptors[port->fifo_tx_desc]->desc->control&DMA_MAX_LENGTH;
+			frame_size = port->tx_descriptors[port->fifo_tx_desc]->desc->control & DMA_MAX_LENGTH;
 		}
-		
-		fscc_port_set_register_rep(port, 0, FIFO_OFFSET, (char *)port->tx_descriptors[port->fifo_tx_desc]->buffer, write_length);
-		data_written = 1;
+
+		// Load the fifo.
+		fscc_port_set_register_rep(port, 0, FIFO_OFFSET, (char*)port->tx_descriptors[port->fifo_tx_desc]->buffer, write_length);
+		data_written += write_length;
 		fifo_space -= size_in_fifo;
-		
-		// Descriptor is empty, time to reset it.
+
+		// If this is a new frame, start the transmit and reset the frame_size.
+		if (frame_size) {
+			fscc_port_set_register(port, 0, BC_FIFO_L_OFFSET, frame_size);
+			fscc_io_execute_transmit(port, 0);
+			frame_size = 0;
+		}
+
+		// Reset the descriptor. Maybe make this into a function.
 		port->tx_descriptors[port->fifo_tx_desc]->desc->data_count = 0;
 		port->tx_descriptors[port->fifo_tx_desc]->desc->control = DESC_CSTOP_BIT;
-
+		
+		// Move on to the next descriptor in the ring.
 		port->fifo_tx_desc++;
-		if(port->fifo_tx_desc == port->memory.tx_num)
+		if (port->fifo_tx_desc == port->memory.tx_num)
 			port->fifo_tx_desc = 0;
 	}
-	if(frame_size) 
-		fscc_port_set_register(port, 0, BC_FIFO_L_OFFSET, frame_size);
 
 	WdfSpinLockRelease(port->board_tx_spinlock);
+
 	return data_written;
 }
 
-int fscc_fifo_read_data(struct fscc_port *port)
+int fscc_fifo_read_data(struct fscc_port* port)
 {
 	size_t i;
 	unsigned rxcnt, receive_length = 0;
 	UINT32 new_control = 0;
+	UINT32 total_from_fifo = 0;
 	
 	WdfSpinLockAcquire(port->board_rx_spinlock);
 	for(i = 0; i < port->memory.rx_num; i++) {
 		
+		// This descriptor is already used, we're full up!
 		new_control = port->rx_descriptors[port->fifo_rx_desc]->desc->control;
 		if((new_control&DESC_CSTOP_BIT)==DESC_CSTOP_BIT)
 			break;
-		
+
+		// Check to see if we have a new frame length, and store it if so.
 		if (port->rx_frame_size == 0) {
-			if (fscc_io_get_RFCNT(port)) 
+			if (fscc_io_get_RFCNT(port)) {
 				port->rx_frame_size = fscc_port_get_register(port, 0, BC_FIFO_L_OFFSET);
+			}
 		}
 		
+		// If we have a frame length, all data must have been moved into the FIFO already.
 		if(port->rx_frame_size) {
+			// Therefore, the remaining data in the frame is length-size.
+			// Unless its negative, then WHOOPS.
 			if (port->rx_frame_size > port->rx_bytes_in_frame)
 				receive_length = port->rx_frame_size - port->rx_bytes_in_frame;
 			else
 				receive_length = 0;
 		}
 		else {
+			// No frame length yet, lets move it out of the FIFO.
 			rxcnt = fscc_io_get_RXCNT(port);
 			receive_length = rxcnt - (rxcnt % 4);
 		}
-		
+
+		// We should only move in as much data as the descriptor can hold so far.
 		receive_length = min(receive_length, port->rx_descriptors[port->fifo_rx_desc]->data_size - (new_control&DMA_MAX_LENGTH));
+
 		// Instead of breaking out if this is 0, we move on to allow the FE/CSTOP processing.
-		
 		if(receive_length)
 			fscc_port_get_register_rep(port, 0, FIFO_OFFSET, (char *)port->rx_descriptors[port->fifo_rx_desc]->buffer+(new_control&DMA_MAX_LENGTH), receive_length);
 		new_control += receive_length;
 		port->rx_bytes_in_frame += receive_length;
+		total_from_fifo += receive_length;
 
 		// We've finished this descriptor, so we finalize it.
 		if((new_control&DMA_MAX_LENGTH) >= (unsigned)port->rx_descriptors[port->fifo_rx_desc]->data_size) {
@@ -887,6 +845,7 @@ int fscc_fifo_read_data(struct fscc_port *port)
 			new_control |= DESC_CSTOP_BIT;
 		}
 		
+		// We have a frame
 		if(port->rx_frame_size > 0) {
 			// We've finished a frame, so we finalize it and clean up a bit.
 			if(port->rx_bytes_in_frame >= port->rx_frame_size) {
@@ -900,8 +859,7 @@ int fscc_fifo_read_data(struct fscc_port *port)
 		
 		// Finalize the descriptor if it's finished.
 		if(new_control&DESC_CSTOP_BIT) {
-			if(timestamp_is_empty(&port->rx_descriptors[port->fifo_rx_desc]->timestamp))
-				set_timestamp(&port->rx_descriptors[port->fifo_rx_desc]->timestamp);
+			set_timestamp(&port->rx_descriptors[port->fifo_rx_desc]->timestamp);
 			port->rx_descriptors[port->fifo_rx_desc]->desc->data_count = port->rx_descriptors[port->fifo_rx_desc]->data_size;
 		}
 		
@@ -916,6 +874,7 @@ int fscc_fifo_read_data(struct fscc_port *port)
 			port->fifo_rx_desc = 0;
 	}
 	WdfSpinLockRelease(port->board_rx_spinlock);
+
 	return STATUS_SUCCESS;
 }
 
@@ -928,7 +887,7 @@ int fscc_user_write_frame(struct fscc_port *port, char *buf, UINT32 data_length,
 	UINT32 start_desc = 0;
 	
 	*out_length = 0;
-	WdfSpinLockAcquire(port->board_tx_spinlock);
+
 	for(i = 0; i < port->memory.tx_num; i++) {
 		if((port->tx_descriptors[port->user_tx_desc]->desc->control&DESC_CSTOP_BIT)!=DESC_CSTOP_BIT) {
 			status = STATUS_BUFFER_TOO_SMALL;
@@ -957,110 +916,101 @@ int fscc_user_write_frame(struct fscc_port *port, char *buf, UINT32 data_length,
 		if(*out_length == data_length)
 			break;
 	}
-	WdfSpinLockRelease(port->board_tx_spinlock);
-	
+
 	// There is no additional prep for DMA.. so lets just start it.
-	if(fscc_port_uses_dma(port) && !fscc_dma_is_tx_running(port)) {
+	if (fscc_port_uses_dma(port) && !fscc_dma_is_tx_running(port)) {
 		fscc_port_set_register(port, 2, DMA_TX_BASE_OFFSET, start_desc);
 		fscc_io_execute_transmit(port, 1);
 	}
+
 	return status;
 }
 
 int fscc_user_read_frame(struct fscc_port *port, char *buf, UINT32 buf_length, UINT32 *out_length)
 {
+	NTSTATUS status = STATUS_BUFFER_TOO_SMALL;
 	UINT32 i;
 	int frame_ready = 0;
-	UINT32 planned_move_size = 0;
-	UINT32 real_move_size = 0;
-	UINT32 bytes_in_descs = 0;
+	UINT32 bytes_in_descriptor = 0, bytes_to_move = 0;
+	UINT32 bytes_to_add = 0, bytes_to_remove = 0;
+	UINT32 frame_size = 0, filled_frame_size = 0;
 	UINT32 total_valid_data = 0;
-	UINT32 filled_frame_size = 0;
-	UINT32 buffer_requirement = 0;
 	UINT32 control = 0;
 	
 	return_val_if_untrue(port, STATUS_UNSUCCESSFUL);
 	
 	*out_length = 0;
-	WdfSpinLockAcquire(port->board_rx_spinlock);
-	
-	frame_ready = fscc_user_next_read_size(port, &bytes_in_descs);
-	if(!frame_ready) {
-		WdfSpinLockRelease(port->board_rx_spinlock);
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	
-	total_valid_data = bytes_in_descs;
-	total_valid_data -= (port->append_status) ? 0 : 2;
-	
-	buffer_requirement = bytes_in_descs;
-	buffer_requirement -= (port->append_status) ? 0 : 2;
-	buffer_requirement += (port->append_timestamp) ? sizeof(fscc_timestamp) : 0;
-	if(buffer_requirement > buf_length) {
-		WdfSpinLockRelease(port->board_rx_spinlock);
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	for(i = 0; i < port->memory.rx_num; i++) {		
-		control = port->rx_descriptors[port->user_rx_desc]->desc->control;
-		
-		planned_move_size = port->rx_descriptors[port->user_rx_desc]->desc->data_count;
-		if((control&DESC_FE_BIT) && (control&DESC_CSTOP_BIT)) {
-			// CSTOP and FE means this is the final desc in a finished frame.
-			// CNT to get the total size of the frame, subtract already gathered bytes.
-			planned_move_size = (control&DMA_MAX_LENGTH) - filled_frame_size;
-		}
-		
-		if(planned_move_size > total_valid_data) 
-			real_move_size = total_valid_data;
-		else 
-			real_move_size = planned_move_size;
-		
-		if(real_move_size)
-			RtlCopyMemory(buf + *out_length, port->rx_descriptors[port->user_rx_desc]->buffer, real_move_size);
-		
-		if(planned_move_size > bytes_in_descs) 
-			bytes_in_descs = 0;
-		else 
-			bytes_in_descs -= planned_move_size;
-		total_valid_data -= real_move_size;
-		filled_frame_size += real_move_size;
-		*out_length += real_move_size;
-		
-		if(bytes_in_descs == 0 && port->append_timestamp) {
-			if(timestamp_is_empty(&port->rx_descriptors[port->user_rx_desc]->timestamp))
-				set_timestamp(&port->rx_descriptors[port->user_rx_desc]->timestamp);
-			RtlCopyMemory(buf + *out_length, &port->rx_descriptors[port->user_rx_desc]->timestamp, sizeof(fscc_timestamp));
-			*out_length += sizeof(fscc_timestamp);
-		}
-		clear_timestamp(&port->rx_descriptors[port->user_rx_desc]->timestamp);
-		port->rx_descriptors[port->user_rx_desc]->desc->control = DESC_HI_BIT;
-		
-		port->user_rx_desc++;
-		if(port->user_rx_desc == port->memory.rx_num) 
-			port->user_rx_desc = 0;
-		
-		if(bytes_in_descs == 0) {
-			if(!port->rx_multiple)
-				break;
-			frame_ready = fscc_user_next_read_size(port, &bytes_in_descs);
-			if(!frame_ready) 
-				break;
-			
-			total_valid_data = bytes_in_descs;
-			total_valid_data -= (port->append_status) ? 0 : 2;
 
-			buffer_requirement = bytes_in_descs;
-			buffer_requirement -= (port->append_status) ? 0 : 2;
-			buffer_requirement += (port->append_timestamp) ? sizeof(fscc_timestamp) : 0;
+	do {
+		// No frame? break.
+		frame_ready = fscc_user_next_read_size(port, &frame_size);
+		if(!frame_ready) break;
+	
+		// We need to track the bytes added to the output and the bytes
+		// we need to remove from the descriptors.
+		total_valid_data = frame_size;
+		bytes_to_add = bytes_to_remove = total_valid_data;
+		bytes_to_add -= (port->append_status) ? 0 : 2;
+		filled_frame_size = 0;
+		
+		// Current data + next frame too big? break.
+		if((*out_length + bytes_to_add + (port->append_timestamp) ? sizeof(fscc_timestamp) : 0) > buf_length) break; 
 
-			if(buffer_requirement > buf_length - *out_length) 
-				break;
-			filled_frame_size = 0;
+		for (i = 0; i < port->memory.rx_num; i++) 
+		{
+			control = port->rx_descriptors[port->user_rx_desc]->desc->control;
+
+			bytes_in_descriptor = port->rx_descriptors[port->user_rx_desc]->desc->data_count;
+			if ((control & DESC_FE_BIT) && (control & DESC_CSTOP_BIT)) {
+				// CSTOP and FE means this is the final desc in a finished frame.
+				// CNT to get the total size of the frame, so we subtract already gathered bytes.
+				bytes_in_descriptor = (control & DMA_MAX_LENGTH) - filled_frame_size;
+			}
 			
+			// This should only occur when append_status = 0 and it's the last descriptor
+			if (bytes_in_descriptor > bytes_to_add)
+				bytes_to_move = bytes_to_add;
+			else
+				bytes_to_move = bytes_in_descriptor;
+
+			if (bytes_to_move)
+				RtlCopyMemory(buf + *out_length, port->rx_descriptors[port->user_rx_desc]->buffer, bytes_to_move);
+
+			if (bytes_in_descriptor > bytes_to_remove) {
+				DbgPrint("BIG ERROR! somehow there's remaining bytes in the descriptor!\n");
+				DbgPrint("b_t_r %d, b_i_d %d, b_t_a %d\n", bytes_to_remove, bytes_in_descriptor, bytes_to_add);
+				DbgPrint("frame size: %d, filled frame size: %d\n", frame_size, filled_frame_size);
+			}
+
+			*out_length += bytes_to_move;
+			bytes_to_add -= bytes_to_move;
+			filled_frame_size += bytes_in_descriptor;
+			if (bytes_in_descriptor > bytes_to_remove) bytes_to_remove = 0;
+			else bytes_to_remove -= bytes_in_descriptor;
+
+			if (bytes_to_add == 0 && port->append_timestamp) {
+				if (timestamp_is_empty(&port->rx_descriptors[port->user_rx_desc]->timestamp))
+					set_timestamp(&port->rx_descriptors[port->user_rx_desc]->timestamp);
+				RtlCopyMemory(buf + *out_length, &port->rx_descriptors[port->user_rx_desc]->timestamp, sizeof(fscc_timestamp));
+				*out_length += sizeof(fscc_timestamp);
+			}
+			clear_timestamp(&port->rx_descriptors[port->user_rx_desc]->timestamp);
+			port->rx_descriptors[port->user_rx_desc]->desc->control = DESC_HI_BIT;
+
+			port->user_rx_desc++;
+			if (port->user_rx_desc == port->memory.rx_num)
+				port->user_rx_desc = 0;
+			
+			// Finished a frame? break.
+			if (bytes_to_remove == 0) {
+				status = STATUS_SUCCESS;
+				break;
+			}
 		}
-	}
-	WdfSpinLockRelease(port->board_rx_spinlock);
-	return STATUS_SUCCESS;
+	} while (port->rx_multiple);
+
+
+	return status;
 }
 
 int fscc_user_read_stream(struct fscc_port *port, char *buf, UINT32 buf_length, UINT32 *out_length)
@@ -1072,7 +1022,6 @@ int fscc_user_read_stream(struct fscc_port *port, char *buf, UINT32 buf_length, 
 	return_val_if_untrue(port, STATUS_UNSUCCESSFUL);
 	
 	*out_length = 0;
-	WdfSpinLockAcquire(port->board_rx_spinlock);
 	for(i = 0; i < port->memory.rx_num; i++) {	
 		control = port->rx_descriptors[port->user_rx_desc]->desc->control;
 		
@@ -1105,19 +1054,8 @@ int fscc_user_read_stream(struct fscc_port *port, char *buf, UINT32 buf_length, 
 		if(port->user_rx_desc == port->memory.rx_num) 
 			port->user_rx_desc = 0;
 	}
-	WdfSpinLockRelease(port->board_rx_spinlock);
 	
 	return STATUS_SUCCESS;
-}
-
-unsigned fscc_io_transmit_frame(struct fscc_port *port)
-{
-	int result;
-
-	result = fscc_fifo_write_data(port);
-	if(result) fscc_io_execute_transmit(port, 0);
-
-	return result;
 }
 
 unsigned fscc_io_has_incoming_data(struct fscc_port *port)
@@ -1223,78 +1161,161 @@ VOID FsccEvtIoRead(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN size_t Length)
 		return;
 	}
 
-	WdfDpcEnqueue(port->process_read_dpc);
+	process_read(port);
 }
 
 VOID FsccEvtIoWrite(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN size_t Length)
 {
 	NTSTATUS status;
-	char *data_buffer = NULL;
-	struct fscc_port *port = 0;
-	UINT32 write_count = 0;
+	struct fscc_port* port = 0;
 
 	port = WdfObjectGet_FSCC_PORT(WdfIoQueueGetDevice(Queue));
-	
+
 	if (Length == 0) {
 		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, Length);
 		return;
 	}
-	
-	if(Length > (port->memory.tx_size * port->memory.tx_num)) {
+
+	if (Length > (port->memory.tx_size * port->memory.tx_num)) {
 		WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
 		return;
 	}
-	
-	if (port->blocking_write) {
-		status = WdfRequestForwardToIoQueue(Request, port->blocking_request_queue);
-		if (!NT_SUCCESS(status)) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, 
-			"WdfRequestForwardToIoQueue failed %!STATUS!", status);
-			WdfRequestComplete(Request, status);
-			return;
-		}
-		WdfDpcEnqueue(port->request_dpc);
-		return;
-	}
-	
-	if(fscc_user_get_tx_space(port) < Length) {
-		WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-		return;
-	}
-	
-	/* Checks to make sure there is a clock present. */
-	if (port->ignore_timeout == FALSE && fscc_port_timed_out(port)) {
-		TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
-		"device stalled (wrong clock mode?)");
-		WdfRequestComplete(Request, STATUS_IO_TIMEOUT);
-		return;
-	}
-	
-	status = WdfRequestRetrieveInputBuffer(Request, Length, (PVOID *)&data_buffer, NULL);
+
+	status = WdfRequestForwardToIoQueue(Request, port->blocking_request_queue);
 	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfRequestRetrieveInputBuffer failed %!STATUS!", status);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestForwardToIoQueue failed %x", status);
 		WdfRequestComplete(Request, status);
 		return;
 	}
-	
-	status = fscc_user_write_frame(port, data_buffer, (UINT32)Length, &write_count);
-	
-	if (port->wait_on_write) {
-		status = WdfRequestForwardToIoQueue(Request, port->write_queue2);
-		if (!NT_SUCCESS(status)) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-			"WdfRequestForwardToIoQueue failed %!STATUS!", status);
-			WdfRequestComplete(Request, status);
-			return;
-		}
-	}
-	else {
-		WdfRequestCompleteWithInformation(Request, status, write_count);
-	}
 
-	if(!fscc_port_uses_dma(port))
-		WdfDpcEnqueue(port->oframe_dpc);
+	process_write(port);
+	if (!fscc_port_uses_dma(port))
+		fscc_fifo_write_data(port);
 }
 
+// Fills the internal buffers with transmit data.
+NTSTATUS process_write(struct fscc_port* port)
+{
+	NTSTATUS status;
+	WDFREQUEST Request;
+	WDF_REQUEST_PARAMETERS params;
+	char* data_buffer = NULL;
+	UINT32 Length;
+	UINT32 write_count = 0;
 
+
+	WdfSpinLockAcquire(port->board_tx_spinlock);
+	while (1) {
+		status = WdfIoQueueRetrieveNextRequest(port->blocking_request_queue, &Request);
+		if (!NT_SUCCESS(status)) {
+			if (status != STATUS_NO_MORE_ENTRIES) {
+				TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfIoQueueRetrieveNextRequest failed %x", status);
+			}
+			break;
+		}
+		WDF_REQUEST_PARAMETERS_INIT(&params);
+		WdfRequestGetParameters(Request, &params);
+		Length = (UINT32)params.Parameters.Write.Length;
+
+		if (fscc_user_get_tx_space(port) < Length) {
+			if (port->blocking_write) {
+				status = WdfRequestRequeue(Request);
+				if (!NT_SUCCESS(status)) {
+					TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestForwardToIoQueue failed %x", status);
+					WdfRequestComplete(Request, status);
+				}
+				break;
+			}
+			else {
+				WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+				break;
+			}
+		}
+
+		/* Checks to make sure there is a clock present. */
+		if (port->ignore_timeout == FALSE && fscc_port_timed_out(port)) {
+			TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "device stalled (wrong clock mode?)");
+			WdfRequestComplete(Request, STATUS_IO_TIMEOUT);
+			break;
+		}
+
+		status = WdfRequestRetrieveInputBuffer(Request, Length, (PVOID*)&data_buffer, NULL);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestRetrieveInputBuffer failed %x", status);
+			WdfRequestComplete(Request, status);
+			continue;
+		}
+		status = fscc_user_write_frame(port, data_buffer, (UINT32)Length, &write_count);
+
+		if (port->wait_on_write) {
+			status = WdfRequestForwardToIoQueue(Request, port->write_queue2);
+			if (!NT_SUCCESS(status)) {
+				TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestForwardToIoQueue failed %x", status);
+				WdfRequestComplete(Request, status);
+			}
+		}
+		else {
+			WdfRequestCompleteWithInformation(Request, status, write_count);
+
+		}
+	}
+
+	WdfSpinLockRelease(port->board_tx_spinlock);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS process_read(struct fscc_port* port)
+{
+	NTSTATUS status = STATUS_SUCCESS;
+	PCHAR data_buffer = NULL;
+	UINT32 read_count = 0;
+	WDFREQUEST request;
+	unsigned length = 0;
+	WDF_REQUEST_PARAMETERS params;
+	UINT32 frame_ready, streaming;
+	UINT32 bytes_ready;
+
+
+	WdfSpinLockAcquire(port->board_rx_spinlock);
+
+	while (1) {
+		streaming = fscc_io_is_streaming(port);
+		frame_ready = fscc_user_next_read_size(port, &bytes_ready);
+		if (bytes_ready == 0) break;
+		if (!streaming && !frame_ready) break;
+
+		status = WdfIoQueueRetrieveNextRequest(port->read_queue2, &request);
+		if (!NT_SUCCESS(status)) {
+			if (status != STATUS_NO_MORE_ENTRIES) {
+				TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfIoQueueRetrieveNextRequest failed %!STATUS!", status);
+			}
+			break;
+		}
+
+
+		WDF_REQUEST_PARAMETERS_INIT(&params);
+		WdfRequestGetParameters(request, &params);
+		length = (unsigned)params.Parameters.Read.Length;
+
+		status = WdfRequestRetrieveOutputBuffer(request, length, (PVOID*)&data_buffer, NULL);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfRequestRetrieveOutputBuffer failed %!STATUS!", status);
+			WdfRequestComplete(request, status);
+			continue;
+		}
+
+		if (streaming) status = fscc_user_read_stream(port, data_buffer, length, &read_count);
+		else status = fscc_user_read_frame(port, data_buffer, length, &read_count);
+
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "fscc_port_{frame,stream}_read failed %!STATUS!", status);
+			WdfRequestComplete(request, status);
+			continue;
+		}
+
+		WdfRequestCompleteWithInformation(request, status, read_count);
+	}
+
+	WdfSpinLockRelease(port->board_rx_spinlock);
+	return STATUS_SUCCESS;
+}
