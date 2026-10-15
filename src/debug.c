@@ -198,9 +198,9 @@ IN PCCHAR  DebugMessage,
 			KdPrint(("fscc-windows.sys: RtlStringCbVPrintfA failed %x\n", status));
 			return;
 		}
-		if (TraceEventsLevel < TRACE_LEVEL_INFORMATION) {
+		if (TraceEventsLevel <= TRACE_PRINT_LEVEL) {
 
-			KdPrint((debugMessageBuffer));
+			KdPrint(("%s\n", debugMessageBuffer));
 		}
 	}
 	va_end(list);

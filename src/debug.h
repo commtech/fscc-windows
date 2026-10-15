@@ -30,6 +30,8 @@ THE SOFTWARE.
 
 #include "Trace.h"
 
+#define TRACE_PRINT_LEVEL TRACE_LEVEL_INFORMATION
+
 void display_register(unsigned bar, unsigned offset, UINT32 old_val,
 UINT32 new_val);
 
