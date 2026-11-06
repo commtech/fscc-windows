@@ -216,16 +216,8 @@ VOID timer_handler(WDFTIMER Timer)
 
 	port = WdfObjectGet_FSCC_PORT(WdfTimerGetParentObject(Timer));
 	
-	if (fscc_port_uses_dma(port)) {
-		process_read(port);
-		process_write(port);
-	}
-	else {
-		fscc_fifo_read_data(port);
-		process_read(port);
-		process_write(port);
-		fscc_fifo_write_data(port);
-	}
+	process_read(port);
+	process_write(port);
 }
 
 /*
@@ -283,28 +275,14 @@ void EvtInterruptDpc(WDFINTERRUPT interrupt, WDFOBJECT device)
 	// This creates a problem in transparent mode with DMA - there's no
 	// mechanism to alert the waiting read request that new data has arrived.
 	// This can be worked around by always using RLC with transparent mode.
-	if (using_dma) {
-		if (isr_value & RFE)
-			fscc_dma_apply_timestamps(port);
+	if (using_dma && (isr_value & RFE)) 
+		fscc_dma_apply_timestamps(port);
 
-		if (isr_value & (DR_HI | DR_FE | RFT | RFS | RFE))
-			process_read(port);
+	if (isr_value & (DR_STOP | DR_FE | DR_HI | RFL | RDO | RFO | RFE | RFT | RFS))
+		process_read(port);
 
-		if (isr_value & (DT_FE | DT_HI | DT_STOP))
-			process_write(port);
-	}
-	else {
-		if (isr_value & (RFE | RFT | RFS | RFO | RDO)) {
-			fscc_fifo_read_data(port);
-			process_read(port);
-		}
-
-		if (isr_value & (TFT | TDU | ALLS)) {
-			process_write(port);
-			fscc_fifo_write_data(port);
-		}
-
-	}
+	if (isr_value & (DT_STOP | DT_FE | DT_HI | TDU | ALLS | TFT))
+		process_write(port);
 
 	if (isr_value & (RFO | RDO | RFL | TDU))
 		DbgPrint("Error! ISR: 0x%8.8x\n", isr_value);

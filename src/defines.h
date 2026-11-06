@@ -142,6 +142,8 @@ typedef struct fscc_port {
 	unsigned fifo_tx_desc; // For non-DMA use, this is where the FIFO is currently working.
 	int tx_bytes_in_frame; // FIFO, How many bytes are in the current TX frame
 	int tx_frame_size; // FIFO, The current TX frame size
+
+	int dma_initialized;
 } FSCC_PORT;
 WDF_DECLARE_CONTEXT_TYPE(FSCC_PORT);
 

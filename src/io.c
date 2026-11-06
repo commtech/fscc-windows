@@ -352,6 +352,7 @@ NTSTATUS FsccEvtDmaEnablerEnable(WDFDMAENABLER DmaEnabler)
 	// Does not work to resolve the hibernate issue.
 	//WdfInterruptEnable(port->interrupt);
 
+	port->dma_initialized = 1;
 	return STATUS_SUCCESS;
 }
 
@@ -396,6 +397,8 @@ NTSTATUS FsccEvtDmaEnablerDisable(WDFDMAENABLER DmaEnabler)
 
 	// Does not work to resolve the hibernate issue.
 	//WdfInterruptDisable(port->interrupt);
+
+	port->dma_initialized = 0;
 
 	return STATUS_SUCCESS;
 }
@@ -549,7 +552,7 @@ BOOLEAN fscc_dma_is_master_dead(struct fscc_port *port)
 // To reset the master, we need to write to the first port, so we skip port_set_register
 void fscc_dma_reset_master(struct fscc_port *port)
 {
-	if (!fscc_port_uses_dma(port)) return;
+	if (!port->has_dma) return;
 	fscc_card_set_register(&port->card, 2, DMACCR_OFFSET, 0x10000);
 }
 
@@ -654,6 +657,10 @@ NTSTATUS fscc_dma_port_enable(struct fscc_port *port)
 
 NTSTATUS fscc_dma_port_disable(struct fscc_port *port)
 {
+	fscc_dma_execute_STOP_T(port);
+	fscc_dma_execute_STOP_R(port);
+	fscc_dma_execute_RST_T(port);
+	fscc_dma_execute_RST_R(port);
 	return fscc_port_set_register(port, 2, DMACCR_OFFSET, 0x00000000);
 }
 
@@ -734,12 +741,8 @@ size_t fscc_user_get_tx_space(struct fscc_port *port)
 #define TX_FIFO_SIZE 4096
 int fscc_fifo_write_data(struct fscc_port *port)
 {
-	UINT32 fifo_space, write_length, frame_size = 0, size_in_fifo;
-	UINT32 data_written = 0;
-	UINT32 i;
-	UINT32 txcnt = 0, tfcnt = 0;
-
-	WdfSpinLockAcquire(port->board_tx_spinlock);
+	UINT32 fifo_space, write_length, i, frame_size = 0;
+	UINT32 txcnt, tfcnt, data_written = 0;
 
 	for (i = 0; i < port->memory.tx_num; i++) {
 		// This descriptor has no data, so break.
@@ -753,9 +756,10 @@ int fscc_fifo_write_data(struct fscc_port *port)
 
 		// If the upcoming descriptor can't fit in the FIFO, break.
 		write_length = port->tx_descriptors[port->fifo_tx_desc]->desc->data_count;
-		size_in_fifo = write_length + (4 - write_length % 4);
-		if (fifo_space < size_in_fifo) 
-			break;
+
+		// Get the lesser.
+		if (fifo_space < write_length) write_length = fifo_space;
+		if (write_length == 0) return 0;
 
 		// If this is a new frame and we can't fit another frame into the frame_count, break.
 		if ((port->tx_descriptors[port->fifo_tx_desc]->desc->control & DESC_FE_BIT) == DESC_FE_BIT) {
@@ -763,32 +767,43 @@ int fscc_fifo_write_data(struct fscc_port *port)
 			if (tfcnt > 254) 
 				break;
 			frame_size = port->tx_descriptors[port->fifo_tx_desc]->desc->control & DMA_MAX_LENGTH;
+			port->tx_descriptors[port->fifo_tx_desc]->desc->control = port->tx_descriptors[port->fifo_tx_desc]->desc->control & ~DESC_FE_BIT;
 		}
 
 		// Load the fifo.
 		fscc_port_set_register_rep(port, 0, FIFO_OFFSET, (char*)port->tx_descriptors[port->fifo_tx_desc]->buffer, write_length);
 		data_written += write_length;
-		fifo_space -= size_in_fifo;
+		fifo_space -= write_length;
+		port->tx_descriptors[port->fifo_tx_desc]->desc->data_count -= write_length;
 
 		// If this is a new frame, start the transmit and reset the frame_size.
 		if (frame_size) {
+			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "CH%d: fifo_write transmiting a frame of %d bytes, starting at descriptor %d.", port->channel, frame_size, port->fifo_tx_desc);
 			fscc_port_set_register(port, 0, BC_FIFO_L_OFFSET, frame_size);
 			fscc_io_execute_transmit(port, 0);
 			frame_size = 0;
 		}
 
-		// Reset the descriptor. Maybe make this into a function.
-		port->tx_descriptors[port->fifo_tx_desc]->desc->data_count = 0;
-		port->tx_descriptors[port->fifo_tx_desc]->desc->control = DESC_CSTOP_BIT;
+		// Move it back
+		if (port->tx_descriptors[port->fifo_tx_desc]->desc->data_count) {
+			RtlMoveMemory(port->tx_descriptors[port->fifo_tx_desc]->buffer,
+				port->tx_descriptors[port->fifo_tx_desc]->buffer + write_length,
+				port->tx_descriptors[port->fifo_tx_desc]->desc->data_count);
+			MemoryBarrier();
+			break;
+		}
+		else
+			port->tx_descriptors[port->fifo_tx_desc]->desc->control = DESC_CSTOP_BIT;
+
+		MemoryBarrier();
 		
 		// Move on to the next descriptor in the ring.
 		port->fifo_tx_desc++;
 		if (port->fifo_tx_desc == port->memory.tx_num)
 			port->fifo_tx_desc = 0;
 	}
-
-	WdfSpinLockRelease(port->board_tx_spinlock);
-
+	if(data_written)
+		DbgPrint("Loaded %d bytes into the TxFIFO\n", data_written);
 	return data_written;
 }
 
@@ -798,8 +813,7 @@ int fscc_fifo_read_data(struct fscc_port* port)
 	unsigned rxcnt, receive_length = 0;
 	UINT32 new_control = 0;
 	UINT32 total_from_fifo = 0;
-	
-	WdfSpinLockAcquire(port->board_rx_spinlock);
+
 	for(i = 0; i < port->memory.rx_num; i++) {
 		
 		// This descriptor is already used, we're full up!
@@ -807,26 +821,36 @@ int fscc_fifo_read_data(struct fscc_port* port)
 		if((new_control&DESC_CSTOP_BIT)==DESC_CSTOP_BIT)
 			break;
 
+		// We want to get the RXCNT before we get the RFCNT, because things can happen inbetween.
+		rxcnt = fscc_io_get_RXCNT(port);
+
 		// Check to see if we have a new frame length, and store it if so.
 		if (port->rx_frame_size == 0) {
 			if (fscc_io_get_RFCNT(port)) {
 				port->rx_frame_size = fscc_port_get_register(port, 0, BC_FIFO_L_OFFSET);
+				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "CH%d: fifo_read creating a frame of %d bytes, starting at descriptor %d.", port->channel, port->rx_frame_size, port->fifo_rx_desc);
 			}
 		}
 		
 		// If we have a frame length, all data must have been moved into the FIFO already.
+		// Therefore we can finish it off.
+		// Otherwise, we only move data if we have a full descriptors worth
+		// BEFORE we checked the RFCNT.
+		// If we move RXCNT after the RFCNT, we could have a race condition.
 		if(port->rx_frame_size) {
 			// Therefore, the remaining data in the frame is length-size.
 			// Unless its negative, then WHOOPS.
 			if (port->rx_frame_size > port->rx_bytes_in_frame)
 				receive_length = port->rx_frame_size - port->rx_bytes_in_frame;
-			else
+			else {
 				receive_length = 0;
+				// This doesn't actually seem to cause an error when it triggers. Which is strange? I don't know
+				// why not, I assumed it would honestly. It should, right?
+			}
 		}
 		else {
-			// No frame length yet, lets move it out of the FIFO.
-			rxcnt = fscc_io_get_RXCNT(port);
 			receive_length = rxcnt - (rxcnt % 4);
+			if (receive_length < port->rx_descriptors[port->fifo_rx_desc]->data_size) break;
 		}
 
 		// We should only move in as much data as the descriptor can hold so far.
@@ -840,14 +864,17 @@ int fscc_fifo_read_data(struct fscc_port* port)
 		total_from_fifo += receive_length;
 
 		// We've finished this descriptor, so we finalize it.
+		// Non-FE desc don't need to set control:CNT, so we don't.
 		if((new_control&DMA_MAX_LENGTH) >= (unsigned)port->rx_descriptors[port->fifo_rx_desc]->data_size) {
-			new_control &= ~DMA_MAX_LENGTH;
+			new_control = port->rx_descriptors[port->fifo_rx_desc]->data_size;
 			new_control |= DESC_CSTOP_BIT;
+			set_timestamp(&port->rx_descriptors[port->fifo_rx_desc]->timestamp);
 		}
 		
 		// We have a frame
 		if(port->rx_frame_size > 0) {
 			// We've finished a frame, so we finalize it and clean up a bit.
+			// FE desc should set control:CNT = total_frame.
 			if(port->rx_bytes_in_frame >= port->rx_frame_size) {
 				new_control = port->rx_frame_size;
 				new_control |= DESC_CSTOP_BIT;
@@ -857,24 +884,17 @@ int fscc_fifo_read_data(struct fscc_port* port)
 			}
 		}
 		
-		// Finalize the descriptor if it's finished.
-		if(new_control&DESC_CSTOP_BIT) {
-			set_timestamp(&port->rx_descriptors[port->fifo_rx_desc]->timestamp);
-			port->rx_descriptors[port->fifo_rx_desc]->desc->data_count = port->rx_descriptors[port->fifo_rx_desc]->data_size;
-		}
-		
 		port->rx_descriptors[port->fifo_rx_desc]->desc->control = new_control;
-		
+
 		// Desc isn't finished, which means we're out of data.
 		if((new_control&DESC_CSTOP_BIT)!=DESC_CSTOP_BIT)
 			break;
-		
+
 		port->fifo_rx_desc++;
 		if(port->fifo_rx_desc == port->memory.rx_num) 
 			port->fifo_rx_desc = 0;
 	}
-	WdfSpinLockRelease(port->board_rx_spinlock);
-
+	MemoryBarrier();
 	return STATUS_SUCCESS;
 }
 
@@ -904,6 +924,7 @@ int fscc_user_write_frame(struct fscc_port *port, char *buf, UINT32 data_length,
 		if(i == 0) {
 			new_control |= DESC_FE_BIT;
 			new_control |= data_length;
+			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "CH%d: user_write loading a frame of %d bytes, starting at descriptor %d.", port->channel, data_length, port->user_tx_desc);
 		}
 		else {
 			new_control |= transmit_length;
@@ -921,6 +942,7 @@ int fscc_user_write_frame(struct fscc_port *port, char *buf, UINT32 data_length,
 	if (fscc_port_uses_dma(port) && !fscc_dma_is_tx_running(port)) {
 		fscc_port_set_register(port, 2, DMA_TX_BASE_OFFSET, start_desc);
 		fscc_io_execute_transmit(port, 1);
+
 	}
 
 	return status;
@@ -965,6 +987,7 @@ int fscc_user_read_frame(struct fscc_port *port, char *buf, UINT32 buf_length, U
 				// CSTOP and FE means this is the final desc in a finished frame.
 				// CNT to get the total size of the frame, so we subtract already gathered bytes.
 				bytes_in_descriptor = (control & DMA_MAX_LENGTH) - filled_frame_size;
+				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "CH%d: user_read finishing a frame of %d bytes, starting at descriptor %d.", port->channel, (control & DMA_MAX_LENGTH), port->user_rx_desc);
 			}
 			
 			// This should only occur when append_status = 0 and it's the last descriptor
@@ -975,12 +998,6 @@ int fscc_user_read_frame(struct fscc_port *port, char *buf, UINT32 buf_length, U
 
 			if (bytes_to_move)
 				RtlCopyMemory(buf + *out_length, port->rx_descriptors[port->user_rx_desc]->buffer, bytes_to_move);
-
-			if (bytes_in_descriptor > bytes_to_remove) {
-				DbgPrint("BIG ERROR! somehow there's remaining bytes in the descriptor!\n");
-				DbgPrint("b_t_r %d, b_i_d %d, b_t_a %d\n", bytes_to_remove, bytes_in_descriptor, bytes_to_add);
-				DbgPrint("frame size: %d, filled frame size: %d\n", frame_size, filled_frame_size);
-			}
 
 			*out_length += bytes_to_move;
 			bytes_to_add -= bytes_to_move;
@@ -1017,39 +1034,25 @@ int fscc_user_read_stream(struct fscc_port *port, char *buf, UINT32 buf_length, 
 {
 	size_t i;
 	UINT32 receive_length = 0;
-	UINT32 control;
 	
 	return_val_if_untrue(port, STATUS_UNSUCCESSFUL);
 	
 	*out_length = 0;
-	for(i = 0; i < port->memory.rx_num; i++) {	
-		control = port->rx_descriptors[port->user_rx_desc]->desc->control;
-		
-		// If not CSTOP && not FE, then break
-		if(!(control&DESC_FE_BIT) && !(control&DESC_CSTOP_BIT))
+	for(i = 0; i < port->memory.rx_num; i++) {
+		// If the descriptor isn't finished, break.
+		if(!(port->rx_descriptors[port->user_rx_desc]->desc->control&DESC_CSTOP_BIT))
+			break;
+
+		// If the descriptor's data can't fit, break.
+		if (buf_length < *out_length + port->rx_descriptors[port->user_rx_desc]->desc->data_count)
 			break;
 		
-		receive_length = min(port->rx_descriptors[port->user_rx_desc]->desc->data_count, buf_length - *out_length);
-		
+		receive_length = port->rx_descriptors[port->user_rx_desc]->desc->data_count;
 		RtlCopyMemory(buf + *out_length, port->rx_descriptors[port->user_rx_desc]->buffer, receive_length);
 		*out_length += receive_length;
 		
-		if(receive_length == port->rx_descriptors[port->user_rx_desc]->desc->data_count) {
-			port->rx_descriptors[port->user_rx_desc]->desc->data_count = port->rx_descriptors[port->user_rx_desc]->data_size;
-			clear_timestamp(&port->rx_descriptors[port->user_rx_desc]->timestamp);
-			if(i%2) port->rx_descriptors[port->user_rx_desc]->desc->control = DESC_HI_BIT;
-			else port->rx_descriptors[port->user_rx_desc]->desc->control = 0;
-		}
-		else {
-			int remaining = port->rx_descriptors[port->user_rx_desc]->desc->data_count - receive_length;
-			// Moving data to the front of the descriptor.
-			RtlMoveMemory(port->rx_descriptors[port->user_rx_desc]->buffer, 
-			port->rx_descriptors[port->user_rx_desc]->buffer+receive_length, 
-			remaining);
-			port->rx_descriptors[port->user_rx_desc]->desc->data_count = remaining;
-			break;
-		}
-		
+		port->rx_descriptors[port->user_rx_desc]->desc->control = DESC_HI_BIT;
+
 		port->user_rx_desc++;
 		if(port->user_rx_desc == port->memory.rx_num) 
 			port->user_rx_desc = 0;
@@ -1189,8 +1192,6 @@ VOID FsccEvtIoWrite(IN WDFQUEUE Queue, IN WDFREQUEST Request, IN size_t Length)
 	}
 
 	process_write(port);
-	if (!fscc_port_uses_dma(port))
-		fscc_fifo_write_data(port);
 }
 
 // Fills the internal buffers with transmit data.
@@ -1259,6 +1260,9 @@ NTSTATUS process_write(struct fscc_port* port)
 
 		}
 	}
+	if (!fscc_port_uses_dma(port)) {
+		fscc_fifo_write_data(port);
+	}
 
 	WdfSpinLockRelease(port->board_tx_spinlock);
 	return STATUS_SUCCESS;
@@ -1275,8 +1279,12 @@ NTSTATUS process_read(struct fscc_port* port)
 	UINT32 frame_ready, streaming;
 	UINT32 bytes_ready;
 
+	if (port->dma_initialized != 1) return 0;
 
 	WdfSpinLockAcquire(port->board_rx_spinlock);
+	
+	if (!fscc_port_uses_dma(port))
+		fscc_fifo_read_data(port);
 
 	while (1) {
 		streaming = fscc_io_is_streaming(port);

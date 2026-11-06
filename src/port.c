@@ -480,10 +480,7 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	default_fscc_clock.frequency = 18432000;
 	for (i = 0; i < 20; i++) default_fscc_clock.clock_bits[i] = clock_bits[i];
 	fscc_port_set_clock_bits(port, &default_fscc_clock);
-	
-	if(fscc_port_uses_dma(port)) 
-		fscc_dma_port_enable(port);
-	
+		
 	// done in FsccEvtDmaEnablerFill
 	//fscc_io_purge_rx(port);
 	//fscc_io_purge_tx(port);
@@ -896,13 +893,6 @@ IN ULONG IoControlCode)
 
 	case FSCC_DISABLE_BLOCKING_WRITE:
 		fscc_port_set_blocking_write(port, FALSE);
-		break;
-	case FSCC_ENABLE_FORCE_FIFO:
-		status = fscc_port_set_force_fifo(port, TRUE);
-		break;
-
-	case FSCC_DISABLE_FORCE_FIFO:
-		status = fscc_port_set_force_fifo(port, FALSE);
 		break;
 
 	case FSCC_GET_FORCE_FIFO: {
@@ -1523,7 +1513,7 @@ NTSTATUS fscc_port_set_force_fifo(struct fscc_port *port, BOOLEAN value)
 		port->force_fifo = (value) ? TRUE : FALSE;
 		if(port->force_fifo) fscc_dma_port_disable(port);
 		else fscc_dma_port_enable(port);
-		fscc_dma_reset_master(port);
+		//fscc_dma_reset_master(port);
 	}
 	return STATUS_SUCCESS;
 }
