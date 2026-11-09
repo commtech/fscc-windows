@@ -51,6 +51,7 @@ NTSTATUS fscc_port_set_port_num(struct fscc_port *port, unsigned value);
 NTSTATUS fscc_port_get_default_memory(struct fscc_port *port, struct fscc_memory *memory);
 NTSTATUS fscc_port_get_default_registers(struct fscc_port *port, struct fscc_registers *regs);
 NTSTATUS fscc_port_set_friendly_name(_In_ WDFDEVICE Device, unsigned portnum);
+NTSTATUS fscc_port_get_default_settings(struct fscc_port *port);
 
 #pragma warning( disable: 4267 )
 
@@ -444,6 +445,11 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 		port->has_dma = 0;
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Board has DMA: %d!", port->has_dma);
 	
+	FSCC_REGISTERS_INIT(port->register_storage);
+	fscc_port_get_default_registers(port, &port->register_storage);
+	fscc_port_get_default_memory(port, &port->requested_memory);
+	fscc_port_get_default_settings(port);
+
 	fscc_io_initialize(port);
 
 	fscc_port_set_append_status(port, DEFAULT_APPEND_STATUS_VALUE);
@@ -453,7 +459,7 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	fscc_port_set_rx_multiple(port, DEFAULT_RX_MULTIPLE_VALUE);
 	fscc_port_set_wait_on_write(port, DEFAULT_WAIT_ON_WRITE_VALUE);
 	fscc_port_set_blocking_write(port, DEFAULT_BLOCKING_WRITE_VALUE);
-	fscc_port_set_force_fifo(port, DEFAULT_FORCE_FIFO_VALUE);
+	fscc_port_set_force_fifo(port, port->default_force_fifo);
 	
 	port->memory.tx_num = 0;
 	port->memory.rx_num = 0;
@@ -461,12 +467,6 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	port->memory.rx_size = 0;
 	port->tx_descriptors = 0;
 	port->rx_descriptors = 0;
-
-	fscc_port_get_default_memory(port, &port->requested_memory);
-	//status = fscc_io_set_memory(port, &port->requested_memory); // done in FsccEvtDmaEnablerFill
-
-	FSCC_REGISTERS_INIT(port->register_storage);
-	fscc_port_get_default_registers(port, &port->register_storage);
 
 	// Set the settings, but with the receiver off.
 	orig_CCR0 = (UINT32)port->register_storage.CCR0;
@@ -1719,6 +1719,32 @@ NTSTATUS fscc_port_get_default_registers(struct fscc_port *port, struct fscc_reg
 	}
 	regs->FCR = (unsigned)value;
 	
+	WdfRegistryClose(devkey);
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS fscc_port_get_default_settings(struct fscc_port* port)
+{
+	NTSTATUS status;
+	WDFKEY devkey;
+	UNICODE_STRING key_str;
+	ULONG value;
+
+	status = WdfDeviceOpenRegistryKey(port->device, PLUGPLAY_REGKEY_DEVICE, STANDARD_RIGHTS_ALL, WDF_NO_OBJECT_ATTRIBUTES, &devkey);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDeviceOpenRegistryKey failed %!STATUS!", status);
+		return status;
+	}
+
+	RtlInitUnicodeString(&key_str, L"FORCE_FIFO");
+	status = WdfRegistryQueryULong(devkey, &key_str, &value);
+	if (!NT_SUCCESS(status)) {
+		value = DEFAULT_FORCE_FIFO_VALUE;
+		status = WdfRegistryAssignULong(devkey, &key_str, value);
+	}
+	port->default_force_fifo = value ? 1 : 0;
+
 	WdfRegistryClose(devkey);
 
 	return STATUS_SUCCESS;

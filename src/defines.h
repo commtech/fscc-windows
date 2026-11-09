@@ -99,6 +99,7 @@ typedef struct fscc_port {
 	BOOLEAN wait_on_write;
 	BOOLEAN blocking_write;
 	BOOLEAN force_fifo;
+	BOOLEAN default_force_fifo;
 	int tx_modifiers;
 	unsigned last_isr_value;
 	unsigned open_counter;

@@ -802,8 +802,7 @@ int fscc_fifo_write_data(struct fscc_port *port)
 		if (port->fifo_tx_desc == port->memory.tx_num)
 			port->fifo_tx_desc = 0;
 	}
-	if(data_written)
-		DbgPrint("Loaded %d bytes into the TxFIFO\n", data_written);
+
 	return data_written;
 }
 
