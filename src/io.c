@@ -167,6 +167,8 @@ NTSTATUS fscc_io_create_rx(struct fscc_port *port, UINT32 number_of_buffers, UIN
 	
 	if(number_of_buffers < 2) 
 		number_of_buffers = 2;
+	if (size_of_buffers > (RX_FIFO_SIZE - 1))
+		size_of_buffers = 8188;
 	if(size_of_buffers % 4)
 		size_of_buffers += (4 - (size_of_buffers % 4));
 	
@@ -208,6 +210,8 @@ NTSTATUS fscc_io_create_tx(struct fscc_port *port, UINT32 number_of_buffers, UIN
 
 	if(number_of_buffers < 2) 
 		number_of_buffers = 2;
+	if (size_of_buffers > (TX_FIFO_SIZE - 1))
+		size_of_buffers = 4094;
 	if(size_of_buffers % 4)
 		size_of_buffers += (4 - (size_of_buffers % 4));
 	
@@ -700,7 +704,6 @@ void fscc_dma_apply_timestamps(struct fscc_port *port)
 	size_t i, cur_desc;
 	UINT32 control = 0;
 
-	WdfSpinLockAcquire(port->board_rx_spinlock);	
 	cur_desc = port->user_rx_desc;
 	for(i=0;i<port->memory.rx_num;i++) {
 		control = port->rx_descriptors[cur_desc]->desc->control;
@@ -715,7 +718,6 @@ void fscc_dma_apply_timestamps(struct fscc_port *port)
 		if(cur_desc == port->memory.rx_num) 
 			cur_desc = 0;
 	}
-	WdfSpinLockRelease(port->board_rx_spinlock);
 }
 
 size_t fscc_user_get_tx_space(struct fscc_port *port)
@@ -738,7 +740,6 @@ size_t fscc_user_get_tx_space(struct fscc_port *port)
 	return space;
 }
 
-#define TX_FIFO_SIZE 4096
 int fscc_fifo_write_data(struct fscc_port *port)
 {
 	UINT32 fifo_space, write_length, i, frame_size = 0;
@@ -757,9 +758,8 @@ int fscc_fifo_write_data(struct fscc_port *port)
 		// If the upcoming descriptor can't fit in the FIFO, break.
 		write_length = port->tx_descriptors[port->fifo_tx_desc]->desc->data_count;
 
-		// Get the lesser.
-		if (fifo_space < write_length) write_length = fifo_space;
-		if (write_length == 0) return 0;
+		// We're only interested in moving full descriptors into the FIFO.
+		if (fifo_space < write_length) break;
 
 		// If this is a new frame and we can't fit another frame into the frame_count, break.
 		if ((port->tx_descriptors[port->fifo_tx_desc]->desc->control & DESC_FE_BIT) == DESC_FE_BIT) {
@@ -784,16 +784,7 @@ int fscc_fifo_write_data(struct fscc_port *port)
 			frame_size = 0;
 		}
 
-		// Move it back
-		if (port->tx_descriptors[port->fifo_tx_desc]->desc->data_count) {
-			RtlMoveMemory(port->tx_descriptors[port->fifo_tx_desc]->buffer,
-				port->tx_descriptors[port->fifo_tx_desc]->buffer + write_length,
-				port->tx_descriptors[port->fifo_tx_desc]->desc->data_count);
-			MemoryBarrier();
-			break;
-		}
-		else
-			port->tx_descriptors[port->fifo_tx_desc]->desc->control = DESC_CSTOP_BIT;
+		port->tx_descriptors[port->fifo_tx_desc]->desc->control = DESC_CSTOP_BIT;
 
 		MemoryBarrier();
 		
@@ -1281,9 +1272,13 @@ NTSTATUS process_read(struct fscc_port* port)
 	if (port->dma_initialized != 1) return 0;
 
 	WdfSpinLockAcquire(port->board_rx_spinlock);
-	
-	if (!fscc_port_uses_dma(port))
+
+	if (!fscc_port_uses_dma(port)) {
 		fscc_fifo_read_data(port);
+	}
+	else {
+		fscc_dma_apply_timestamps(port);
+	}
 
 	while (1) {
 		streaming = fscc_io_is_streaming(port);

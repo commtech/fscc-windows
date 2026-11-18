@@ -24,6 +24,8 @@ THE SOFTWARE.
 #include <ntddk.h>
 #include <wdf.h>
 
+#define TX_FIFO_SIZE 4096
+#define RX_FIFO_SIZE 8192
 
 struct clock_data_fscc {
 	unsigned long frequency;
@@ -118,8 +120,8 @@ typedef struct fscc_port {
 	WDFSPINLOCK board_rx_spinlock; /* Anything that will alter the state of rx at a board level */
 	WDFSPINLOCK board_tx_spinlock; /* Anything that will alter the state of rx at a board level */
 
-	WDFDPC oframe_dpc;
-	WDFDPC iframe_dpc;
+	WDFDPC tx_dpc;
+	WDFDPC rx_dpc;
 	WDFDPC isr_alert_dpc;
 	WDFDPC request_dpc;
 	WDFDPC process_read_dpc;

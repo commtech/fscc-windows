@@ -33,6 +33,8 @@ THE SOFTWARE.
 EVT_WDF_INTERRUPT_ISR fscc_isr;
 
 EVT_WDF_DPC alls_worker;
+EVT_WDF_DPC rx_worker;
+EVT_WDF_DPC tx_worker;
 
 EVT_WDF_TIMER timer_handler;
 

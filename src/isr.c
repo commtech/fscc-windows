@@ -77,7 +77,24 @@ BOOLEAN fscc_isr(WDFINTERRUPT Interrupt, ULONG MessageID)
 
 	port->last_isr_value |= isr_value;
 
-	WdfInterruptQueueDpcForIsr(Interrupt);
+	// TODO 
+	// DR_HI is not triggering at all. I've checked IMR, I've checked
+	// framing mode and transparent mode, no DR_HI.
+	// This creates a problem in transparent mode with DMA - there's no
+	// mechanism to alert the waiting read request that new data has arrived.
+	// This can be worked around by always using RLC with transparent mode.
+
+	if (isr_value & (DR_STOP | DR_FE | DR_HI | RFL | RDO | RFO | RFE | RFT | RFS))
+		WdfDpcEnqueue(port->rx_dpc);
+
+	if (isr_value & (DT_STOP | DT_FE | DT_HI | TDU | ALLS | TFT))
+		WdfDpcEnqueue(port->tx_dpc);
+
+	//if (isr_value & (RFO | RDO | RFL | TDU))
+	//	DbgPrint("Error! ISR: 0x%8.8x\n", isr_value);
+
+	if (isr_value & ALLS)
+		WdfDpcEnqueue(port->alls_dpc);
 
 	return handled;
 }
@@ -220,83 +237,49 @@ VOID timer_handler(WDFTIMER Timer)
 	process_write(port);
 }
 
+void rx_worker(WDFDPC Dpc)
+{
+	struct fscc_port* port = 0;
+	
+	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
+
+	return_if_untrue(port);
+	process_read(port);
+}
+
+void tx_worker(WDFDPC Dpc)
+{
+	struct fscc_port* port = 0;
+
+	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
+
+	return_if_untrue(port);
+	process_write(port);
+}
+
 /*
 NTSTATUS EvtWdfInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
 {
-	struct fsccxmc_port* port = 0;
-	UINT32 h2coffset, c2hoffset;
+	struct fscc_port* port = 0;
 
 	UNREFERENCED_PARAMETER(Interrupt);
-	port = WdfObjectGet_FSCCXMC_PORT(AssociatedDevice);
+	port = WdfObjectGet_FSCC_PORT(AssociatedDevice);
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "CH%d: Interrupts disabled!\n", port->channel);
-
-	h2coffset = 0x1 << port->channel;
-	c2hoffset = 0x1 << (port->channel + 4);
-	disable_channel_interrupts(port, (h2coffset | c2hoffset));
 
 	return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtWdfInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE AssociatedDevice)
 {
-	struct fsccxmc_port* port = 0;
-	UINT32 h2coffset, c2hoffset;
+	struct fscc_port* port = 0;
 
 	UNREFERENCED_PARAMETER(Interrupt);
-	port = WdfObjectGet_FSCCXMC_PORT(AssociatedDevice);
+	port = WdfObjectGet_FSCC_PORT(AssociatedDevice);
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "CH%d: Interrupts enabled!\n", port->channel);
 
-	h2coffset = 0x1 << port->channel;
-	c2hoffset = 0x1 << (port->channel + 4);
-	enable_channel_interrupts(port, (h2coffset | c2hoffset));
-
 	return STATUS_SUCCESS;
-
 }
 */
-
-void EvtInterruptDpc(WDFINTERRUPT interrupt, WDFOBJECT device)
-{
-	struct fscc_port* port = 0;
-	UINT32 isr_value;
-	unsigned using_dma = 0;
-
-	UNREFERENCED_PARAMETER(interrupt);
-
-	port = WdfObjectGet_FSCC_PORT(device);
-
-	isr_value = port->last_isr_value;
-	port->last_isr_value = 0;
-
-	using_dma = fscc_port_uses_dma(port);
-	// TODO 
-	// DR_HI is not triggering at all. I've checked IMR, I've checked
-	// framing mode and transparent mode, no DR_HI.
-	// This creates a problem in transparent mode with DMA - there's no
-	// mechanism to alert the waiting read request that new data has arrived.
-	// This can be worked around by always using RLC with transparent mode.
-	if (using_dma && (isr_value & RFE)) 
-		fscc_dma_apply_timestamps(port);
-
-	if (isr_value & (DR_STOP | DR_FE | DR_HI | RFL | RDO | RFO | RFE | RFT | RFS))
-		process_read(port);
-
-	if (isr_value & (DT_STOP | DT_FE | DT_HI | TDU | ALLS | TFT))
-		process_write(port);
-
-	if (isr_value & (RFO | RDO | RFL | TDU))
-		DbgPrint("Error! ISR: 0x%8.8x\n", isr_value);
-
-	// TODO error handling for RDO, RFO, TDU, etc?
-
-
-	if (isr_value & ALLS)
-		WdfDpcEnqueue(port->alls_dpc);
-
-	isr_alert_worker(port, isr_value);
-
-	return;
-}
 
 NTSTATUS CreateInterruptNoResource(struct fscc_port* port)
 {
@@ -304,7 +287,7 @@ NTSTATUS CreateInterruptNoResource(struct fscc_port* port)
 	WDF_OBJECT_ATTRIBUTES  interruptAttributes;
 	NTSTATUS status;
 
-	WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, fscc_isr, EvtInterruptDpc);
+	WDF_INTERRUPT_CONFIG_INIT(&interruptConfig, fscc_isr, NULL);
 	interruptConfig.ShareVector = WdfTrue;
 	//interruptConfig.EvtInterruptEnable = EvtWdfInterruptEnable;
 	//interruptConfig.EvtInterruptDisable = EvtWdfInterruptDisable;

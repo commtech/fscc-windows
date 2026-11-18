@@ -28,19 +28,15 @@ THE SOFTWARE.
 
 #define DEVICE_NAME "fscc"
 
-// NUM * SIZE = new memory_cap
-// Because we are preallocating instead of setting a cap, the 
-// new default values are much lower than the original memory cap.
-// Adjust these at your own risk, too large of values can cause
-// a BSOD, caused by the DPC watchdog.
+// NUM * SIZE = new memory_cap. These default values should be good for most situations.
 
 // The NUM can be any positive number greater than 1.
-#define DEFAULT_BUFFER_RX_NUM 200
-#define DEFAULT_BUFFER_TX_NUM 200
+#define DEFAULT_BUFFER_RX_NUM 2048
+#define DEFAULT_BUFFER_TX_NUM 128
+
 // The SIZE should ALWAYS be in 4 byte increments.
-// The SIZE should be smaller than the FIFO, ideally a lot smaller.
 #define DEFAULT_BUFFER_RX_SIZE 256
-#define DEFAULT_BUFFER_TX_SIZE 256
+#define DEFAULT_BUFFER_TX_SIZE 4096
 
 #define DEFAULT_TIMEOUT_VALUE 20
 #define DEFAULT_HOT_PLUG_VALUE 0
