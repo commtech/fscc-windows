@@ -69,7 +69,6 @@ There are likely other configuration options you will need to set up for your  o
 - [Append Timestamp](docs/append-timestamp.md)
 - [Blocking Write](docs/blocking-write.md)
 - [Clock Frequency](docs/clock-frequency.md)
-- [Force FIFO](docs/force-fifo.md)
 - [Ignore Timeout](docs/ignore-timeout.md)
 - [Memory](docs/memory.md)
 - [Purge](docs/purge.md)
@@ -133,6 +132,9 @@ The default registers and memory values are stored in:
 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\MF\PCI#VEN_18F7&DEV_00XXXXXXXXXXXXXXXXXXXX#Child0X\Device Parameters\`
 
 These registers and memory values will only take effect as default values, and only after a reboot.
+
+##### What is FORCE_FIFO?
+There is almost no reason to force a SuperFSCC family card to operate without DMA, but FORCE_FIFO allows the user to choose to do so. This will cause significantly lower performance. It is, by default, off and can only be adjusted in the registry.
 
 
 ##### Which resitors are for termination?
@@ -356,9 +358,7 @@ At this point you can install the 'legacy' version of the driver without the new
 
 
 ##### Do I need to do anything special to use DMA?
-No! If you have a board with DMA enabled (the SuperFSCC family), the drivers will automatically utilize DMA for both transmit and receive (as of version 3.0.0). If you find you do not want to use DMA, you can disable it by using ENABLE_FORCE_FIFO. You can switch back to DMA by using DISABLE_FORCE_FIFO. 
-
-It is advisable to purge after switching between DMA and FIFO mode.
+No! If you have a board with DMA enabled (the SuperFSCC family), the drivers will automatically utilize DMA for both transmit and receive (as of version 3.0.0). If you find you do not want to use DMA, you can disable it by setting FORCE_FIFO in the registry.
 
 
 ## Build Dependencies
@@ -377,6 +377,6 @@ We follow [Semantic Versioning](http://semver.org/) when creating releases.
 
 ## License
 
-Copyright (C) 2023 [Commtech, Inc.](https://fastcomproducts.com/)
+Copyright (C) 2026 [Commtech, Inc.](https://fastcomproducts.com/)
 
 Licensed under the [MIT license](https://opensource.org/licenses/MIT).
