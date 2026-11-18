@@ -1,6 +1,6 @@
 # ChangeLog
 
-## [3.0.2.0](https://github.com/commtech/fscc-windows/releases/tag/v3.0.2.0) (06/03/2025)
+## [3.0.2.0](https://github.com/commtech/fscc-windows/releases/tag/v3.0.2.0) (11/18/2026)
 - Updated files for Windows 10 Universal driver compatibility, including but not limited to:
 	* Changing from ExAllocPoolWithTag to ExAllocPool2
 	* Changing several size_t to UINT32 when dealing with registers or DMA.
@@ -11,14 +11,11 @@
 	* Updating project files for VS2022 compatibility
 - Removed support for Windows 7, Windows 8, Windows 8.1, and anything else before Windows 10. This should have been noted and done on the 3.0.0 release, but those releases were pushed forward to resolve some customer issues. We will be deprecating 3.0.0 and 3.0.1 as a result.
 - Changed the way the clock generator was set, requiring new code for setting the clock speed.
-- Re-added the ability to adjust the memory buffers while the driver is in operation.
+- Re-added the ability to adjust the memory buffers while the system is on (SET_MEMORY).
 - Added FSCC_RESET_DMA. This should rarely be needed, but should be available.
 - Changed the format of the clock structure to be in line with serialfc-windows. The intent is to move all 3.x.x.x drivers to this format for clocks.
 - Added a "KnownIssues.md" file to list any outstanding unresolved issues.
-
 ** KNOWN BUG: If your system goes into hibernation mode, it may stop interrupts entirely. Because of the way the drivers are designed, they may still seem to work but they will be orders of magnitude slower. The only resolution is to restart the system entirely. It is strongly suggested to not allow hibernation mode in systems with FSCC cards installed. **
-
-
 
 ## [3.0.1](DEPRECATED)(https://github.com/commtech/fscc-windows/releases/tag/v3.0.1) (01/09/2023)
 - Removed the ability to adjust the memory buffers while the driver is in operation.
