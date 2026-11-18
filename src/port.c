@@ -46,6 +46,9 @@ EVT_WDF_FILE_CLOSE FsccFileClose;
 EVT_WDF_DEVICE_PREPARE_HARDWARE FsccEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE FsccEvtDeviceReleaseHardware;
 
+NTSTATUS fscc_port_create_queues(struct fscc_port* port);
+NTSTATUS fscc_port_create_dpcs(struct fscc_port* port);
+NTSTATUS fscc_port_create_spinlocks(struct fscc_port* port);
 NTSTATUS fscc_port_get_port_num(struct fscc_port *port, unsigned *port_num);
 NTSTATUS fscc_port_set_port_num(struct fscc_port *port, unsigned value);
 NTSTATUS fscc_port_get_default_memory(struct fscc_port *port, struct fscc_memory *memory);
@@ -62,22 +65,13 @@ IN PWDFDEVICE_INIT DeviceInit)
 	struct fscc_port *port = 0;
 	WDF_OBJECT_ATTRIBUTES attributes;
 	WDFDEVICE device;
-	WDF_IO_QUEUE_CONFIG queue_config;
-
 	WCHAR device_name_buffer[20];
 	UNICODE_STRING device_name;
-
 	WCHAR dos_name_buffer[30];
 	UNICODE_STRING dos_name;
-
 	WDF_DEVICE_STATE    device_state;
-
 	WDF_PNPPOWER_EVENT_CALLBACKS  pnpPowerCallbacks;
 	WDF_DEVICE_PNP_CAPABILITIES pnpCaps;
-
-	WDF_DPC_CONFIG dpcConfig;
-	WDF_OBJECT_ATTRIBUTES dpcAttributes;
-
 	WDF_FILEOBJECT_CONFIG deviceConfig;
 
 	static int instance = 0;
@@ -164,107 +158,13 @@ IN PWDFDEVICE_INIT DeviceInit)
 
 	status = CreateInterruptNoResource(port);
 	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfInterruptCreate failed %x\n", status);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfInterruptCreate failed %x", status);
 		return 0;
 	}
 
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
-	queue_config.EvtIoDeviceControl = FsccEvtIoDeviceControl;
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->ioctl_queue);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
-		return 0;
-	}
-	status = WdfDeviceConfigureRequestDispatching(port->device,
-	port->ioctl_queue, WdfRequestTypeDeviceControl);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDeviceConfigureRequestDispatching failed %!STATUS!", status);
-		return 0;
-	}
-
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
-	queue_config.EvtIoWrite = FsccEvtIoWrite;
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->write_queue);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	status = WdfDeviceConfigureRequestDispatching(port->device,
-	port->write_queue, WdfRequestTypeWrite);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDeviceConfigureRequestDispatching failed %!STATUS!", status);
-		return 0;
-	}
-
-
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->write_queue2);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->blocking_request_queue);
+	status = fscc_port_create_queues(port);
 	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
-	queue_config.EvtIoRead = FsccEvtIoRead;
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->read_queue);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	status = WdfDeviceConfigureRequestDispatching(port->device,
-	port->read_queue, WdfRequestTypeRead);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDeviceConfigureRequestDispatching failed %!STATUS!", status);
-		return 0;
-	}
-
-
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->read_queue2);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-
-	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
-
-	status = WdfIoQueueCreate(port->device, &queue_config,
-	WDF_NO_OBJECT_ATTRIBUTES, &port->isr_queue);
-	if(!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfIoQueueCreate failed %!STATUS!", status);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "fscc_port_create_queues failed with %x", status);
 		return 0;
 	}
 
@@ -349,44 +249,19 @@ IN PWDFDEVICE_INIT DeviceInit)
 		return 0;
 	}
 
-	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-	attributes.ParentObject = port->device;
-
-	status = WdfSpinLockCreate(&attributes, &port->board_settings_spinlock);
+	status = fscc_port_create_spinlocks(port);
 	if (!NT_SUCCESS(status)) {
 		WdfObjectDelete(port->device);
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfSpinLockCreate failed %!STATUS!", status);
+			"fscc_port_create_spinlocks failed %x", status);
 		return 0;
 	}
 
-	status = WdfSpinLockCreate(&attributes, &port->board_rx_spinlock);
+	status = fscc_port_create_dpcs(port);
 	if (!NT_SUCCESS(status)) {
 		WdfObjectDelete(port->device);
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfSpinLockCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	status = WdfSpinLockCreate(&attributes, &port->board_tx_spinlock);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfSpinLockCreate failed %!STATUS!", status);
-		return 0;
-	}
-
-	WDF_DPC_CONFIG_INIT(&dpcConfig, &alls_worker);
-	dpcConfig.AutomaticSerialization = TRUE;
-
-	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
-	dpcAttributes.ParentObject = port->device;
-
-	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->alls_dpc);
-	if (!NT_SUCCESS(status)) {
-		WdfObjectDelete(port->device);
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-		"WdfDpcCreate failed %!STATUS!", status);
+			"fscc_port_create_dpcs failed %x", status);
 		return 0;
 	}
 
@@ -443,7 +318,6 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 		port->has_dma = 1;
 	else 
 		port->has_dma = 0;
-	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Board has DMA: %d!", port->has_dma);
 	
 	FSCC_REGISTERS_INIT(port->register_storage);
 	fscc_port_get_default_registers(port, &port->register_storage);
@@ -460,6 +334,7 @@ WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated)
 	fscc_port_set_wait_on_write(port, DEFAULT_WAIT_ON_WRITE_VALUE);
 	fscc_port_set_blocking_write(port, DEFAULT_BLOCKING_WRITE_VALUE);
 	fscc_port_set_force_fifo(port, port->default_force_fifo);
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "CH%d: Port is using %s!", port->channel, fscc_port_uses_dma(port) ? "DMA" : "FIFO");
 	
 	port->memory.tx_num = 0;
 	port->memory.rx_num = 0;
@@ -957,6 +832,197 @@ IN ULONG IoControlCode)
 	}
 
 	WdfRequestCompleteWithInformation(Request, status, bytes_returned);
+}
+
+NTSTATUS fscc_port_create_queues(struct fscc_port* port)
+{
+	NTSTATUS status;
+	WDF_IO_QUEUE_CONFIG queue_config;
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
+	queue_config.EvtIoDeviceControl = FsccEvtIoDeviceControl;
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->ioctl_queue);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+	status = WdfDeviceConfigureRequestDispatching(port->device,
+		port->ioctl_queue, WdfRequestTypeDeviceControl);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfDeviceConfigureRequestDispatching failed %!STATUS!", status);
+		return 0;
+	}
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
+	queue_config.EvtIoWrite = FsccEvtIoWrite;
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->write_queue);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	status = WdfDeviceConfigureRequestDispatching(port->device,
+		port->write_queue, WdfRequestTypeWrite);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfDeviceConfigureRequestDispatching failed %!STATUS!", status);
+		return 0;
+	}
+
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->write_queue2);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->blocking_request_queue);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchSequential);
+	queue_config.EvtIoRead = FsccEvtIoRead;
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->read_queue);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	status = WdfDeviceConfigureRequestDispatching(port->device,
+		port->read_queue, WdfRequestTypeRead);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfDeviceConfigureRequestDispatching failed %!STATUS!", status);
+		return 0;
+	}
+
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->read_queue2);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+
+	WDF_IO_QUEUE_CONFIG_INIT(&queue_config, WdfIoQueueDispatchManual);
+
+	status = WdfIoQueueCreate(port->device, &queue_config,
+		WDF_NO_OBJECT_ATTRIBUTES, &port->isr_queue);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfIoQueueCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS fscc_port_create_dpcs(struct fscc_port* port)
+{
+	NTSTATUS status;
+	WDF_DPC_CONFIG dpcConfig;
+	WDF_OBJECT_ATTRIBUTES dpcAttributes;
+
+	WDF_DPC_CONFIG_INIT(&dpcConfig, &alls_worker);
+	dpcConfig.AutomaticSerialization = TRUE;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
+	dpcAttributes.ParentObject = port->device;
+
+	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->alls_dpc);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDpcCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	WDF_DPC_CONFIG_INIT(&dpcConfig, &tx_worker);
+	dpcConfig.AutomaticSerialization = TRUE;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
+	dpcAttributes.ParentObject = port->device;
+
+	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->tx_dpc);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDpcCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	WDF_DPC_CONFIG_INIT(&dpcConfig, &rx_worker);
+	dpcConfig.AutomaticSerialization = TRUE;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
+	dpcAttributes.ParentObject = port->device;
+
+	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->rx_dpc);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDpcCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS fscc_port_create_spinlocks(struct fscc_port* port)
+{
+	NTSTATUS status;
+	WDF_OBJECT_ATTRIBUTES attributes;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+	attributes.ParentObject = port->device;
+
+	status = WdfSpinLockCreate(&attributes, &port->board_settings_spinlock);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfSpinLockCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	status = WdfSpinLockCreate(&attributes, &port->board_rx_spinlock);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfSpinLockCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	status = WdfSpinLockCreate(&attributes, &port->board_tx_spinlock);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+			"WdfSpinLockCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	return STATUS_SUCCESS;
 }
 
 UINT32 fscc_port_get_register(struct fscc_port *port, unsigned bar,
