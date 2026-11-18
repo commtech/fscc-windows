@@ -211,7 +211,7 @@ NTSTATUS fscc_io_create_tx(struct fscc_port *port, UINT32 number_of_buffers, UIN
 	if(number_of_buffers < 2) 
 		number_of_buffers = 2;
 	if (size_of_buffers > (TX_FIFO_SIZE - 1))
-		size_of_buffers = 4094;
+		size_of_buffers = 4092;
 	if(size_of_buffers % 4)
 		size_of_buffers += (4 - (size_of_buffers % 4));
 	
