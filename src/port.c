@@ -56,7 +56,7 @@ NTSTATUS fscc_port_get_default_registers(struct fscc_port *port, struct fscc_reg
 NTSTATUS fscc_port_set_friendly_name(_In_ WDFDEVICE Device, unsigned portnum);
 NTSTATUS fscc_port_get_default_settings(struct fscc_port *port);
 
-#pragma warning( disable: 4267 )
+//#pragma warning( disable: 4267 )
 
 struct fscc_port *fscc_port_new(WDFDRIVER Driver,
 IN PWDFDEVICE_INIT DeviceInit)
@@ -981,6 +981,19 @@ NTSTATUS fscc_port_create_dpcs(struct fscc_port* port)
 	dpcAttributes.ParentObject = port->device;
 
 	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->rx_dpc);
+	if (!NT_SUCCESS(status)) {
+		WdfObjectDelete(port->device);
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDpcCreate failed %!STATUS!", status);
+		return 0;
+	}
+
+	WDF_DPC_CONFIG_INIT(&dpcConfig, &isr_alert_worker);
+	dpcConfig.AutomaticSerialization = TRUE;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&dpcAttributes);
+	dpcAttributes.ParentObject = port->device;
+
+	status = WdfDpcCreate(&dpcConfig, &dpcAttributes, &port->isr_alert_dpc);
 	if (!NT_SUCCESS(status)) {
 		WdfObjectDelete(port->device);
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDpcCreate failed %!STATUS!", status);

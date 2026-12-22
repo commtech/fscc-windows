@@ -30,7 +30,7 @@ THE SOFTWARE.
 #include "isr.tmh"
 #endif
 
-#pragma warning( disable: 4127 )
+//#pragma warning( disable: 4127 )
 
 #define TX_FIFO_SIZE 4096
 #define MAX_LEFTOVER_BYTES 3
@@ -90,24 +90,32 @@ BOOLEAN fscc_isr(WDFINTERRUPT Interrupt, ULONG MessageID)
 	if (isr_value & (DT_STOP | DT_FE | DT_HI | TDU | ALLS | TFT))
 		WdfDpcEnqueue(port->tx_dpc);
 
-	//if (isr_value & (RFO | RDO | RFL | TDU))
-	//	DbgPrint("Error! ISR: 0x%8.8x\n", isr_value);
-
 	if (isr_value & ALLS)
 		WdfDpcEnqueue(port->alls_dpc);
+
+	WdfDpcEnqueue(port->isr_alert_dpc);
 
 	return handled;
 }
 
-void isr_alert_worker(struct fscc_port *port, UINT32 isr_value)
+void isr_alert_worker(WDFDPC Dpc)
 {
+	struct fscc_port *port = 0;
 	NTSTATUS status = STATUS_SUCCESS;
 	WDFREQUEST Request;
 	unsigned *mask = 0;
 	unsigned *matches = 0;
+	unsigned isr_value = 0;
 	WDFREQUEST tagRequest = NULL;
 	WDFREQUEST prevTagRequest = NULL;
 	
+	port = WdfObjectGet_FSCC_PORT(WdfDpcGetParentObject(Dpc));
+
+	/* This isn't thread safe but I'm not worrying about it because
+	   the main ISR routine isn't effected. */
+	isr_value = port->last_isr_value;
+	port->last_isr_value = 0;
+
 	do {
 		status = WdfIoQueueFindRequest(
 		port->isr_queue,
@@ -198,10 +206,6 @@ void isr_alert_worker(struct fscc_port *port, UINT32 isr_value)
 			prevTagRequest = tagRequest;
 		}
 	} while (TRUE);
-
-#ifdef DEBUG
-	//print_interrupts(isr_value);
-#endif
 }
 
 void alls_worker(WDFDPC Dpc)
